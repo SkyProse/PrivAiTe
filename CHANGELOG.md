@@ -42,6 +42,24 @@ All notable changes to this project are documented here. The format follows
   all cached no longer delays every other request until its whole walk is done.
   A single leaf or event that is slow in itself can still exceed that.
 
+- 0.8.4 stopped reporting a password that starts like a call or a variable:
+  `Password: Ot(_sQgO!4U`, a labeled password of the benchmark, was read as a
+  function call, and `$uperman1` as a shell variable. A call now needs an
+  argument list after its bracket, and a `$name` is a reference only as an
+  upper-case environment variable or when it is named after the secret
+  (`$DB_PASSWORD`, `$password`). On the benchmark's 1,607 documents the rules
+  report what 0.8.3 reported.
+- With the MiniLM presets, one control character in a request (the colours of
+  a terminal, the backspace of a progress bar) failed the whole request with a
+  500: the tokenizer drops those characters and the coverage check refused the
+  text.
+- With the `light` preset, code reached the provider with addresses and
+  places in it: `os.getenv` as `<URL_1>tenv`, `self.password` as
+  `<URL_1>ssword`, `default=None` as `default=<LOCATION_1>`. A URL without a
+  scheme that stops inside a longer word is dropped, and so is a spaCy entity
+  that is exactly `None`, `True`, `False` or `null`.
+- `'password' => $password` (PHP, Ruby) had its `>` reported as the secret.
+  `password: !vault |` and placeholders such as `YOUR_API_KEY` are left alone.
 ### Changed
 - Adaptive Fast is the production baseline: mandatory synchronous rules and
   known signatures, a shared encrypted persistent backlog, and one external
