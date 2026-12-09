@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from privaite.api.dependencies import get_config, get_pii_engine, record_pii_stats
 from privaite.api.pipeline import SSE_HEADERS, resolve_input
 from privaite.config.schema import GatewayUpstreamConfig, PrivAiTeConfig
+from privaite.gateway.count_cache import CountTokensCache, cacheable_body
 from privaite.gateway.protocols import ANTHROPIC_MESSAGES, OPENAI_RESPONSES, ProtocolSpec
 from privaite.gateway.relay import (
     forward_request_headers,
@@ -51,9 +52,15 @@ def build_gateway_router(config: PrivAiTeConfig) -> APIRouter | None:
     )
     for spec, upstream, scrub in wiring:
         for local_path, upstream_path in spec.routes:
+            count_cache = (
+                CountTokensCache(config.gateway.count_tokens_cache)
+                if local_path == "/v1/messages/count_tokens"
+                and config.gateway.count_tokens_cache.enabled
+                else None
+            )
             router.add_api_route(
                 local_path,
-                _make_handler(spec, upstream, upstream_path, scrub),
+                _make_handler(spec, upstream, upstream_path, scrub, count_cache),
                 methods=["POST"],
                 response_model=None,
             )
@@ -61,10 +68,14 @@ def build_gateway_router(config: PrivAiTeConfig) -> APIRouter | None:
 
 
 def _make_handler(
-    spec: ProtocolSpec, upstream: GatewayUpstreamConfig, upstream_path: str, scrub: ScrubFn
+    spec: ProtocolSpec,
+    upstream: GatewayUpstreamConfig,
+    upstream_path: str,
+    scrub: ScrubFn,
+    count_cache: CountTokensCache | None,
 ) -> Callable[[Request], Awaitable[Response]]:
     async def handler(request: Request) -> Response:
-        return await _gateway_call(request, spec, upstream, upstream_path, scrub)
+        return await _gateway_call(request, spec, upstream, upstream_path, scrub, count_cache)
 
     handler.__name__ = f"gateway_{spec.name}{upstream_path.replace('/', '_')}"
     return handler
@@ -76,6 +87,7 @@ async def _gateway_call(
     upstream: GatewayUpstreamConfig,
     upstream_path: str,
     scrub: ScrubFn,
+    count_cache: CountTokensCache | None,
 ) -> Response:
     config = get_config(request)
     engine = get_pii_engine(request)
@@ -83,6 +95,7 @@ async def _gateway_call(
     mapping: PIIMapping | None = None
     content = raw
     wants_stream = False
+    cacheable = False
 
     if config.pii.enabled and engine is not None:
         try:
@@ -105,9 +118,21 @@ async def _gateway_call(
         if error is not None:
             return error
         content = json.dumps(payload, ensure_ascii=False).encode()
+        cacheable = count_cache is not None and mapping is not None and cacheable_body(payload)
 
     url = upstream.base_url.rstrip("/") + upstream_path
     headers = forward_request_headers(request.headers, upstream.forward_headers)
+    cache_key = None
+    if cacheable and count_cache is not None:
+        effective_request = request.app.state.gateway_client.build_request(
+            "POST", url, params=request.url.query or None, headers=headers, content=content
+        )
+        cache_key = count_cache.key(effective_request)
+        if cache_key is not None:
+            count = count_cache.get(cache_key)
+            if count is not None:
+                logger.info("gateway %s -> 200 (count cache hit)", request.url.path)
+                return JSONResponse({"input_tokens": count})
     upstream_resp = await send_upstream(
         request.app.state.gateway_client, url, request.url.query, headers, content
     )
@@ -130,7 +155,9 @@ async def _gateway_call(
 
     if not do_restore or engine is None or mapping is None:
         return StreamingResponse(
-            passthrough_stream(upstream_resp),
+            count_cache.stream(cache_key, upstream_resp)
+            if count_cache is not None and cache_key is not None
+            else passthrough_stream(upstream_resp),
             status_code=upstream_resp.status_code,
             headers=resp_headers,
         )
@@ -154,6 +181,8 @@ async def _gateway_call(
 
     data = await upstream_resp.aread()
     await upstream_resp.aclose()
+    if count_cache is not None and cache_key is not None:
+        count_cache.remember(cache_key, upstream_resp, data)
     try:
         parsed = json.loads(data)
     except ValueError:

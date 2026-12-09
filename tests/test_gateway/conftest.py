@@ -93,6 +93,7 @@ def make_gateway_app(
     gateway_enabled: bool = True,
     detector: PIIDetector | None = None,
     block_entities: list[str] | None = None,
+    count_cache: bool = False,
 ):
     config = PrivAiTeConfig(
         server=ServerConfig(host="127.0.0.1", port=8400),
@@ -105,7 +106,12 @@ def make_gateway_app(
             deanonymization=DeanonymizationConfig(enabled=deanonymize),
             block_entities=block_entities or [],
         ),
-        gateway=GatewayConfig(enabled=gateway_enabled),
+        gateway=GatewayConfig.model_validate(
+            {
+                "enabled": gateway_enabled,
+                **({"count_tokens_cache": {"enabled": True}} if count_cache else {}),
+            }
+        ),
         logging=LoggingConfig(format="text", level="debug"),
     )
     app = create_app(config)

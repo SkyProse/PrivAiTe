@@ -48,6 +48,10 @@ providers:
 # agent sessions. See docs/gateway.md.
 # gateway:
 #   enabled: true
+#   count_tokens_cache:                     # off by default; exact counts only
+#     enabled: true                          # hits skip upstream auth revalidation
+#     max_entries: 4096
+#     ttl_seconds: 60
 #   anthropic:
 #     base_url: "https://api.anthropic.com/v1"
 #   openai_responses:                          # beta (Codex)

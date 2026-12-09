@@ -4,12 +4,18 @@ import asyncio
 import hashlib
 import json
 import logging
+from contextlib import nullcontext
 from typing import Any, NamedTuple
 
 from privaite.config.schema import PIIConfig
 from privaite.pii.allow_list import ALWAYS_PROTECTED, apply_allow_list, compile_rules
 from privaite.pii.anonymizer import Anonymizer
-from privaite.pii.cache import DetectionCache, entities_from_spans, spans_from_entities
+from privaite.pii.cache import (
+    CachedDetection,
+    DetectionCache,
+    entities_from_spans,
+    spans_from_entities,
+)
 from privaite.pii.deanonymizer import DeAnonymizer
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity, merge_entities
@@ -136,6 +142,9 @@ class PIIEngine:
             if config.detection_cache.enabled
             else None
         )
+        self._flights: dict[
+            tuple[asyncio.AbstractEventLoop, bytes], asyncio.Future[CachedDetection | bool | None]
+        ] = {}
         # The rules that qualify a value for propagation (_with_known_values).
         # They follow the Presidio detector: switched off with it, or by name.
         self._secret_rules: Any = None
@@ -819,39 +828,68 @@ class PIIEngine:
         return (await self._detect_all_detailed(text, language)).entities
 
     async def _detect_all_detailed(self, text: str, language: str = "en") -> DetectionReport:
-        """`_detect_text`, at most `pii.max_concurrent_detections` at a time.
+        cache = self._cache
+        if cache is None or not self.detectors:
+            return await self._detect_limited(text, language)
 
-        A text already in the cache does not wait. One that waited is looked up
-        again once it gets its turn, so requests that arrived together with the
-        same new text are served by the detection the first of them ran.
-        """
-        if self._detections is None or (
-            self._cache is not None
-            and self._cache.peek(self._cache.key(text, language, self._detector_fingerprint()))
-        ):
+        loop = asyncio.get_running_loop()
+        while True:
+            fingerprint = self._detector_fingerprint()
+            key = cache.key(text, language, fingerprint)
+            flight_key = (loop, key)
+            cached = cache.get(key)
+            if cached is not None:
+                return DetectionReport(*(entities_from_spans(spans, text) for spans in cached))
+            flight = self._flights.get(flight_key)
+            if flight is not None:
+                result = await asyncio.shield(flight)
+                if result is None:  # owner cancelled; another caller may take over
+                    continue
+                if isinstance(result, bool):
+                    raise PIIProcessingError()
+                return DetectionReport(*(entities_from_spans(spans, text) for spans in result))
+
+            # No await between lookup and publication, and each loop has its own
+            # flight. Only span metadata is shared, never the mutable report.
+            flight = loop.create_future()
+            self._flights[flight_key] = flight
+            try:
+                async with self._detections or nullcontext():
+                    if fingerprint != self._detector_fingerprint():
+                        flight.set_result(None)
+                        continue
+                    report = await self._detect_text(text, language)
+                if fingerprint != self._detector_fingerprint():
+                    flight.set_result(None)
+                    continue
+                spans: CachedDetection = (
+                    spans_from_entities(report.entities),
+                    spans_from_entities(report.allowed),
+                    spans_from_entities(report.not_allowed),
+                )
+                cache.put(key, spans)
+                flight.set_result(spans)
+                return report
+            except asyncio.CancelledError:
+                flight.set_result(None)
+                raise
+            except BaseException:
+                # Don't retain an exception traceback (which can hold request text).
+                flight.set_result(False)
+                raise
+            finally:
+                del self._flights[flight_key]
+
+    async def _detect_limited(self, text: str, language: str) -> DetectionReport:
+        if self._detections is None:
             return await self._detect_text(text, language)
         async with self._detections:
             return await self._detect_text(text, language)
 
-    async def _detect_text(self, text: str, language: str = "en") -> DetectionReport:
-        """The merged detections to redact, with what pii.allow_list let
-        through. Every scanned surface and the inspect endpoint come through
-        here, so the list applies once, the same way, before the cache, the
-        propagation of known credentials, the block gate and the anonymizer."""
+    async def _detect_text(self, text: str, language: str) -> DetectionReport:
+        """Run detectors and apply the allow list before any result is shared."""
         if not self.detectors:
             return DetectionReport([], [], [])
-
-        cache = self._cache
-        cache_key: bytes | None = None
-        if cache is not None:
-            cache_key = cache.key(text, language, self._detector_fingerprint())
-            cached = cache.get(cache_key)
-            if cached is not None:
-                # Rebuild entities against the LIVE text: the cache stores span
-                # metadata only, never values. The block_entities gate and the
-                # anonymizer both run downstream on every request, cached or
-                # not, so a hit changes latency and nothing else.
-                return DetectionReport(*(entities_from_spans(spans, text) for spans in cached))
 
         tasks = [detector.detect(text, language) for detector in self.detectors]
         try:
@@ -890,16 +928,4 @@ class PIIEngine:
             logger.error("PII detection result processing failed; request will be blocked")
             raise PIIProcessingError() from None
 
-        # Only a fully successful merge is cached: any failure above raised, so
-        # an error can never be replayed as an empty (fail-open) result.
-        report = DetectionReport(verdict.redacted, verdict.allowed, verdict.not_allowed)
-        if cache is not None and cache_key is not None:
-            cache.put(
-                cache_key,
-                (
-                    spans_from_entities(report.entities),
-                    spans_from_entities(report.allowed),
-                    spans_from_entities(report.not_allowed),
-                ),
-            )
-        return report
+        return DetectionReport(verdict.redacted, verdict.allowed, verdict.not_allowed)

@@ -509,9 +509,9 @@ class PIIConfig(StrictModel):
     # (an ONNX run over a long text, a spaCy parse), so peak memory is the
     # models plus about this many detections. An agent CLI sends several
     # requests together that carry the same new message (count_tokens
-    # alongside messages): a request that waited here looks in the detection
-    # cache again, so the burst costs one detection. A text already in the
-    # cache never waits. None (the default) does not limit.
+    # alongside messages). With detection_cache enabled, overlapping misses
+    # for identical text share a detection, and a cache hit never waits.
+    # None (the default) does not limit distinct detections.
     max_concurrent_detections: int | None = Field(default=None, ge=1)
     # A name a detector found once is masked wherever the rest of the request
     # repeats it, the whole name and each of its words. Off by default: a model
@@ -598,6 +598,12 @@ class GatewayUpstreamConfig(StrictModel):
     forward_headers: list[str] | None = None
 
 
+class CountTokensCacheConfig(StrictModel):
+    enabled: bool = False
+    max_entries: int = Field(default=4096, ge=1)
+    ttl_seconds: int = Field(default=60, ge=1)
+
+
 class GatewayConfig(StrictModel):
     # Opt-in agent-CLI gateway: relays Anthropic Messages and OpenAI Responses
     # traffic through the same scrub/restore engine. The client authenticates
@@ -605,6 +611,7 @@ class GatewayConfig(StrictModel):
     # validates credentials on gateway routes. Off by default so nothing about
     # the proxy changes when disabled.
     enabled: bool = False
+    count_tokens_cache: CountTokensCacheConfig = Field(default_factory=CountTokensCacheConfig)
     anthropic: GatewayUpstreamConfig = Field(
         default_factory=lambda: GatewayUpstreamConfig(base_url="https://api.anthropic.com/v1")
     )

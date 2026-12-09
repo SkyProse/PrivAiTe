@@ -8,13 +8,15 @@ import asyncio
 import threading
 import time
 
+import pytest
+
 from privaite.config.schema import (
     DetectionCacheConfig,
     DetectorsConfig,
     PIIConfig,
     PresidioDetectorConfig,
 )
-from privaite.pii.engine import PIIEngine
+from privaite.pii.engine import PIIEngine, PIIProcessingError
 from privaite.pii.entity import PIIEntity
 
 
@@ -83,13 +85,16 @@ async def test_distinct_texts_never_exceed_the_limit():
     assert detector.peak == 2
 
 
-async def test_a_burst_of_the_same_new_text_costs_one_detection():
-    engine, detector = make_engine(1)
+@pytest.mark.parametrize("limit", [None, 1, 3])
+async def test_a_burst_of_the_same_new_text_costs_one_detection(limit):
+    engine, detector = make_engine(limit)
 
     results = await asyncio.gather(*(engine.inspect_text("Marie wrote this") for _ in range(6)))
 
     assert detector.calls == 1
     assert all([(e.entity_type, e.text) for e in r] == [("PERSON", "Marie")] for r in results)
+    results[0].clear()
+    assert len(results[1]) == 1
 
 
 async def test_a_cached_text_does_not_wait_behind_a_detection():
@@ -114,3 +119,85 @@ async def test_without_a_limit_detections_overlap_as_before():
     await asyncio.gather(*(engine.inspect_text(f"text number {i}") for i in range(4)))
 
     assert detector.peak == 4
+
+
+async def test_distinct_cached_misses_still_overlap():
+    engine, detector = make_engine(None)
+    await asyncio.gather(*(engine.inspect_text(f"text number {i}") for i in range(4)))
+    assert detector.peak == 4
+
+
+async def test_cancelled_waiter_does_not_cancel_detection():
+    engine, detector = make_engine(None)
+    owner = asyncio.create_task(engine.inspect_text("Alice wrote this"))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(engine.inspect_text("Alice wrote this"))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert await owner == []
+    assert await engine.inspect_text("Alice wrote this") == []
+    assert detector.calls == 1
+
+
+async def test_cancelled_owner_allows_waiter_to_finish():
+    engine, detector = make_engine(None)
+    owner = asyncio.create_task(engine.inspect_text("Alice wrote this"))
+    await asyncio.sleep(0)
+    waiter = asyncio.create_task(engine.inspect_text("Alice wrote this"))
+    await asyncio.sleep(0)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    assert await asyncio.wait_for(waiter, 1) == []
+    assert await engine.inspect_text("Alice wrote this") == []
+    assert detector.calls == 2
+
+
+async def test_failed_detection_is_shared_but_never_cached():
+    engine, detector = make_engine(None)
+    original = detector.detect
+
+    async def fail(text, language="en"):
+        await original(text, language)
+        raise RuntimeError("synthetic detector failure")
+
+    detector.detect = fail
+    results = await asyncio.gather(
+        *(engine.inspect_text("Alice wrote this") for _ in range(4)), return_exceptions=True
+    )
+    assert all(isinstance(result, PIIProcessingError) for result in results)
+    assert detector.calls == 1
+    detector.detect = original
+    assert await engine.inspect_text("Alice wrote this") == []
+    assert detector.calls == 2
+
+
+async def test_queued_detection_does_not_cache_under_old_fingerprint():
+    engine, detector = make_engine(1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def detect(text, language="en"):
+        if text == "hold":
+            started.set()
+            await release.wait()
+            return []
+        if engine.config.detectors.presidio.score_threshold < 0.5:
+            return [PIIEntity("PERSON", text, 0, len(text), 0.9, "slow")]
+        return []
+
+    detector.detect = detect
+    config = engine.config.detectors.presidio
+    config.score_threshold = 0.8
+    blocker = asyncio.create_task(engine.inspect_text("hold"))
+    await started.wait()
+    queued = asyncio.create_task(engine.inspect_text("sample"))
+    await asyncio.sleep(0)
+    config.score_threshold = 0.1
+    release.set()
+    await blocker
+    assert len(await queued) == 1
+    config.score_threshold = 0.8
+    assert await engine.inspect_text("sample") == []

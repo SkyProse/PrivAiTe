@@ -1248,10 +1248,10 @@ the lemmas a context word is matched against. A text longer than spaCy's
 at once across requests; each holds its own working memory (an ONNX run over
 a long text took about 0.7GB in our measurements). An agent CLI sends several
 requests together that carry the same new message (`count_tokens` alongside
-`messages`): with a limit, a request that waited looks in the detection cache
-again when its turn comes, so the burst costs one detection instead of one per
-request. A text already in the cache never waits. Peak memory is then the
-models plus about `max_concurrent_detections` detections.
+`messages`): with the detection cache enabled, overlapping misses for exact
+text in the same event loop share one detector run, even without a limit.
+Distinct texts can still run concurrently. A cache hit never waits. Peak
+memory with a limit is the models plus about `max_concurrent_detections` detections.
 
 ## Name propagation
 
@@ -1689,6 +1689,16 @@ See [request-local window reuse](configuration.md#repeated-onnx-windows-within-o
 
 **If you enable the detection cache** (`pii.detection_cache`, off by default), one nuance is added to the promise above. The reversible mapping is still per-request and still dropped when the request ends. But the cache keeps PII-derived **metadata** in process memory for up to its TTL (default 30 minutes) after a request ends: salted BLAKE2b hashes of recently scanned text fragments, plus the positions, types, scores and detector sources of the PII spans found in them. An expired entry is never served again; it is removed from memory on the first cache write after its expiry, and the whole cache is cleared at shutdown, so only a process that goes completely idle keeps its last (expired, unusable) entries longer, until that next write or shutdown. No text, no PII values, no anonymized output, and nothing on disk. The honest delta: an attacker who can already read process memory (who today sees every in-flight request and its full mapping) additionally gains, for up to the TTL after traffic stops (longer only in the idle-process case above), (a) confirmation that a specific candidate text was recently processed, since the hash salt sits in the same memory, and (b) the positions and types of PII inside documents they obtained elsewhere. They gain no raw values and no ability to reverse placeholders. In multi-user deployments there is also a dedup timing side channel: the cache is shared across auth keys, and a cache hit is observably faster than a miss, so one user can in principle probe whether an exact text was recently sent by another. Leave the cache off if any of this matters for your deployment; enable it for [agent CLI sessions](gateway.md), where it removes the cost of re-scanning the entire resent conversation on every turn.
 
+Overlapping detection-cache misses for the same text in one event loop also
+share a detector run; the same cross-user timing caveat applies. Waiters receive
+span metadata and reconstruct their own entities and mapping.
+
+The optional [gateway token-count cache](gateway.md#optional-exact-token-count-reuse)
+retains salted effective-request digests, integer counts and timestamps only.
+It scopes reuse to the forwarded credentials and headers; it does not retain
+credentials or prompt bytes. Hits bypass provider credential revalidation until
+expiry, so leave it disabled when immediate revocation is required.
+
 For GDPR/HIPAA: treat this as pseudonymization + transfer minimization, not anonymization. If you need irreversible removal, use `method: "redact"`; the shipped configs already do that for `SECRET` and mask `CREDIT_CARD`, per-type, on top of reversible placeholders for everything else ([entity overrides](configuration.md#entity-overrides-per-type-methods)). Audit it on your own data: [docs/verify.md](verify.md).
 
 
@@ -1899,6 +1909,28 @@ pii:
   detection_cache:
     enabled: true
 ```
+
+### Optional exact token-count reuse
+
+```yaml
+gateway:
+  count_tokens_cache:
+    enabled: true
+    max_entries: 4096
+    ttl_seconds: 60
+```
+
+Off by default. Repeated Anthropic `count_tokens` requests with a successful
+scrub, supported text/tool content and the same effective request (including
+credentials, model, headers and upstream URL) can reuse a successful exact
+provider count. No local token estimate is used. Only a salted digest, count
+and timestamp are retained. The block gate still runs on each request.
+
+A hit does not contact the provider, so credential revocation, quota or model
+changes may not be reflected until the TTL expires. No old request IDs or rate
+limit headers are replayed. Requests without forwarded credentials, media,
+unsupported shapes, provider errors and responses with explicit cache directives
+are not cached. Generation is unaffected.
 
 ## Claude Code
 

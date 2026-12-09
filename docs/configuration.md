@@ -631,10 +631,10 @@ the lemmas a context word is matched against. A text longer than spaCy's
 at once across requests; each holds its own working memory (an ONNX run over
 a long text took about 0.7GB in our measurements). An agent CLI sends several
 requests together that carry the same new message (`count_tokens` alongside
-`messages`): with a limit, a request that waited looks in the detection cache
-again when its turn comes, so the burst costs one detection instead of one per
-request. A text already in the cache never waits. Peak memory is then the
-models plus about `max_concurrent_detections` detections.
+`messages`): with the detection cache enabled, overlapping misses for exact
+text in the same event loop share one detector run, even without a limit.
+Distinct texts can still run concurrently. A cache hit never waits. Peak
+memory with a limit is the models plus about `max_concurrent_detections` detections.
 
 ## Name propagation
 

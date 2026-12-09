@@ -88,6 +88,28 @@ pii:
     enabled: true
 ```
 
+### Optional exact token-count reuse
+
+```yaml
+gateway:
+  count_tokens_cache:
+    enabled: true
+    max_entries: 4096
+    ttl_seconds: 60
+```
+
+Off by default. Repeated Anthropic `count_tokens` requests with a successful
+scrub, supported text/tool content and the same effective request (including
+credentials, model, headers and upstream URL) can reuse a successful exact
+provider count. No local token estimate is used. Only a salted digest, count
+and timestamp are retained. The block gate still runs on each request.
+
+A hit does not contact the provider, so credential revocation, quota or model
+changes may not be reflected until the TTL expires. No old request IDs or rate
+limit headers are replayed. Requests without forwarded credentials, media,
+unsupported shapes, provider errors and responses with explicit cache directives
+are not cached. Generation is unaffected.
+
 ## Claude Code
 
 ```bash
