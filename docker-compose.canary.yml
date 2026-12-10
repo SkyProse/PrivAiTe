@@ -1,0 +1,26 @@
+# Local synthetic-only performance canary. No external networking or production state.
+services:
+  canary:
+    image: localhost/privaite:adaptive-canary-current
+    build:
+      context: .
+      dockerfile: scripts/Containerfile.canary
+    pull_policy: never
+    network_mode: none
+    environment:
+      PRIVAITE_ADAPTIVE_PRE_SCAN: "false"
+      PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE: "fast"
+      CANARY_AGENTS: "8"
+      CANARY_CONTEXT_TOKENS: "350000"
+      CANARY_SEED_SIGNATURES: "1"
+      CANARY_SECRET_FIXTURE: "1"
+    volumes:
+      - privaite-hf:/home/privaite/.cache/huggingface:ro
+    healthcheck:
+      disable: true
+    restart: "no"
+    command: ["python", "/app/scripts/adaptive_canary_benchmark.py"]
+
+volumes:
+  privaite-hf:
+    external: true

@@ -18,6 +18,21 @@ scores only, uses the current text's offsets, and is cleared on completion or
 cancellation. It does not retain input text, token IDs or mappings between requests.
 See [request-local window reuse](configuration.md#repeated-onnx-windows-within-one-request).
 
+**If you enable the shared MiniLM window cache**
+(`pii.detectors.minilm.shared_window_cache_max_windows`, zero by default),
+the same salted exact-input hashes and token labels/scores survive across
+requests to that detector. The LRU is bounded by the configured window count;
+entries expire after the configured TTL (default five minutes) from insertion.
+An expired entry is never served and is swept at the next write (idle processes
+can retain expired metadata until then or shutdown). Shutdown and model
+reinitialization clear the cache; late writes to a closed cache are rejected.
+No token IDs, text, offsets, raw logits, mappings or anonymized output are
+retained in this cache, and nothing is written to disk. A process-memory
+attacker gains evidence about candidate token sequences and their detected
+labels. Requests from different users share the cache, so timing can reveal
+whether a candidate window was recently processed. Leave it disabled if these
+risks matter. Per-request mapping and policy enforcement are unchanged.
+
 **What it protects against:** the LLM provider storing, training on, or logging your raw PII. The provider receives placeholders (`<PERSON_1>`, …) for everything the detector catches, across message content, tool-call arguments, and multimodal text.
 
 **What it does NOT protect against:**
@@ -44,5 +59,45 @@ retains salted effective-request digests, integer counts and timestamps only.
 It scopes reuse to the forwarded credentials and headers; it does not retain
 credentials or prompt bytes. Hits bypass provider credential revalidation until
 expiry, so leave it disabled when immediate revocation is required.
+
+## Adaptive Fast production profile
+
+The production profile performs mandatory structured-secret and name rules,
+configured structured recognizers, dictionaries, custom patterns and exact
+signature lookup before forwarding. Detection, lookup and anonymization
+errors block the request. MiniLM runs only in one local background learner.
+**Unknown PII, including unrecognized credentials and names, may reach the
+provider before learning.** Learning may lag, fail, produce false positives
+or yield spans that cannot be represented as searchable signatures. It cannot
+retroactively protect a forwarded request or guarantee subsequent masking.
+
+The signature database retains keyed exact-value digests, entity types and
+shape/length metadata across restarts, not source values or reversible maps.
+The projects in a deployment share one namespace: learned detections and
+false positives can affect every project. A key holder can test candidate
+values offline; clients may infer membership from redactions or timing.
+Keep the database, key and learner within the same trusted boundary, restrict
+access, and separate unrelated users or organizations. External commits
+invalidate reader verdict caches. Raw rule and secret span caches retain only
+salted hashes and metadata; the signature scanner's bounded scan-local memo
+uses source offsets and exact equality checks against live text.
+
+The shared queue stores AES-256-GCM authenticated ciphertext, not cleartext,
+with domain-separated keys and random nonces. The key holder can decrypt
+unfinished requests. Job lengths, counts, timing and keyed equality remain
+observable; crashes leave pending jobs for the next run. The producer memo
+holds only bounded keyed digests and span offsets. Keep state and key private;
+exclude the queue from backups and synchronization. The learner deletes jobs
+only after successful learning, using SQLite secure-delete, which does not
+guarantee forensic erasure on SSDs or copy-on-write filesystems. The 1 GiB
+accounting budget is not a physical filesystem quota; finite storage can
+reject tasks, and this is observable in producer counters.
+
+The proxies open signature connections read-only and the encrypted queue as
+producers. The single learner holds the consumer lock and writes signatures.
+These are application roles, not filesystem isolation against a compromised
+proxy: the shared key and writable state volume are trusted. The key mount is
+read-only in proxies. No provider verification or runtime catalog downloads
+are used by the structured-secret rules.
 
 For GDPR/HIPAA: treat this as pseudonymization + transfer minimization, not anonymization. If you need irreversible removal, use `method: "redact"`; the shipped configs already do that for `SECRET` and mask `CREDIT_CARD`, per-type, on top of reversible placeholders for everything else ([entity overrides](configuration.md#entity-overrides-per-type-methods)). Audit it on your own data: [docs/verify.md](verify.md).

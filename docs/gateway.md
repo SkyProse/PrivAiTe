@@ -110,6 +110,40 @@ limit headers are replayed. Requests without forwarded credentials, media,
 unsupported shapes, provider errors and responses with explicit cache directives
 are not cached. Generation is unaffected.
 
+When enabled, `GET /stats` includes `count_tokens_cache`: aggregate hits, misses,
+stores, bypass reasons, upstream rejection reasons and current cache entries.
+`expired` counts misses on expired entries still present in the cache.
+`same_request`, `body_changed`, `headers_changed` and `url_changed` compare only
+consecutive eligible requests across the process (changes can overlap; headers
+include content length). The cache still requires an exact match across all
+three parts. Diagnostics keep only three salted digests of the last eligible
+request and a fixed set of saturating 64-bit counters in memory, reset on restart.
+No request data, digests or per-request diagnostic records are emitted or stored
+on disk.
+
+### Optional stage timing logs
+
+Set `gateway.stage_timings: true` (default `false`) to emit one INFO record
+under `privaite.gateway.timings` for each gateway POST request. The JSON
+message contains only the fixed route, HTTP status, completion flag and
+monotonic durations in milliseconds:
+
+- `scrub_ms`: input scrub and policy decision, including failures;
+- `upstream_ms`: provider request through response headers or transport failure;
+- `restore_ms`: local JSON tree restoration or sum of SSE event processing
+  and flush durations, excluding network waits;
+- `first_body_ms`: time through the first nonempty ASGI body send;
+- `total_ms`: time through final body send, or termination on incomplete responses.
+
+Unreached stages are `null`, including upstream on exact count-cache hits.
+`complete` means the final ASGI body send succeeded, not that the client
+received it. An incomplete stream is logged with `complete: false`.
+`status: null` means no response start was observed (an outer error handler
+may still send a 500 response).
+No payload, query, credentials, request ID or entity values are included.
+Timing, route and status metadata can still be correlated with other logs;
+enable only for diagnostics and apply the operator's log retention policy.
+
 ## Claude Code
 
 ```bash

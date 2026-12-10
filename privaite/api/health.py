@@ -62,9 +62,14 @@ async def ready(request: Request, response: Response) -> dict:
 
 @router.get("/stats")
 async def stats(request: Request) -> dict:
+    cache = getattr(request.app.state, "count_tokens_cache", None)
+    result = {"count_tokens_cache": cache.stats()} if cache is not None else {}
+    engine = getattr(request.app.state, "pii_engine", None)
+    if engine is not None and engine.config.adaptive.enabled:
+        result["adaptive"] = engine.adaptive_stats()
     tracker = getattr(request.app.state, "pii_tracker", None)
     if tracker is None:
-        return {"enabled": False}
+        return {"enabled": False, **result}
 
     sessions = {}
     with tracker._lock:
@@ -76,4 +81,4 @@ async def stats(request: Request) -> dict:
                 "by_type": dict(s.pii_count),
             }
 
-    return {"enabled": True, "sessions": sessions}
+    return {"enabled": True, "sessions": sessions, **result}

@@ -38,6 +38,30 @@ def _interpolate_env_vars(obj: object) -> object:
     return obj
 
 
+def _apply_adaptive_pre_scan(raw: object) -> object:
+    """Apply an explicit Compose/environment override without enabling Adaptive."""
+    pre_scan = os.environ.get("PRIVAITE_ADAPTIVE_PRE_SCAN")
+    profile = os.environ.get("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE")
+    if pre_scan is None and profile is None:
+        return raw
+    if pre_scan is not None and pre_scan.lower() not in ("true", "false"):
+        raise ValueError("PRIVAITE_ADAPTIVE_PRE_SCAN must be true or false")
+    if profile is not None and profile not in ("standard", "fast"):
+        raise ValueError("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE must be standard or fast")
+    if not isinstance(raw, dict):
+        return raw
+    pii = raw.setdefault("pii", {})
+    if not isinstance(pii, dict):
+        return raw
+    adaptive = pii.setdefault("adaptive", {})
+    if isinstance(adaptive, dict):
+        if pre_scan is not None:
+            adaptive["pre_scan"] = pre_scan.lower() == "true"
+        if profile is not None:
+            adaptive["foreground_profile"] = profile
+    return raw
+
+
 def load_config(path: str | Path | None = None) -> PrivAiTeConfig:
     # override=False so the explicit environment (e.g. PRIVAITE_CONFIG_PATH set by
     # the CLI from --config) wins over .env; .env only fills in variables that are
@@ -59,12 +83,12 @@ def load_config(path: str | Path | None = None) -> PrivAiTeConfig:
             "No config file at default path %s; starting with built-in defaults (0 providers)",
             path,
         )
-        return PrivAiTeConfig()
+        return PrivAiTeConfig.model_validate(_apply_adaptive_pre_scan({}))
 
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
 
-    interpolated = _interpolate_env_vars(raw)
+    interpolated = _apply_adaptive_pre_scan(_interpolate_env_vars(raw))
     try:
         return PrivAiTeConfig.model_validate(interpolated)
     except ValidationError as exc:

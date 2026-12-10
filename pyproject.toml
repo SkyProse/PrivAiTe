@@ -56,6 +56,9 @@ dependencies = [
     "pymorphy3>=2.0",
     "pymorphy3-dicts-ru>=2.4",
     "pyahocorasick>=2.1",
+    "regex>=2024.11.6",
+    "cryptography>=50.0.2",
+    "filelock>=3.13",
 ]
 
 [project.optional-dependencies]

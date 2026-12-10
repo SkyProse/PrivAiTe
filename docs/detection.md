@@ -28,6 +28,41 @@ The default engine. Handles structured PII through pattern matching and basic NE
 
 Presidio is faster than the contextual model and produces few false positives on the clean benchmark documents. It misses names that spaCy doesn't recognize and arbitrary passwords without a recognized field name or URI/header structure.
 
+Long documents use cheap candidate regex gates for the known stock IBAN and
+IP patterns. IBAN candidates are matched at their exact prefix positions with
+checksum validation on bounded windows; the IP rule keeps the original
+validated scan on candidate-bearing text, including IPv6/CIDR and context
+scores. An unrecognized
+upstream pattern definition or regex flag change falls back to the original
+scan; the gates do not disable either entity type.
+
+The structured credential recognizer groups its regexes behind necessary
+syntax markers (field names, URI separators, CLI options, environment
+assignments, authorization headers, PEM and JWT markers). The marker checks
+never suppress a matching rule. It also includes a reviewed offline subset of
+21 provider-specific Gitleaks patterns, pinned to
+[upstream commit 5f6ec56](https://github.com/gitleaks/gitleaks/blob/5f6ec56cfa6f8c67648d863582c7ae2f206d5c1c/config/gitleaks.toml)
+with MIT attribution in `privaite/pii/gitleaks_rules.py`. An Aho–Corasick
+index identifies literal candidate prefixes and runs only the corresponding
+anchored regexes. No upstream entropy/allowlist suppression, external scanner
+process or online verification is used. Explicit inline API token/secret
+fields require opaque values; generic TOKEN/SECRET/KEY remain line-start
+rules. This is a curated addition, not complete Gitleaks or complete
+credential coverage.
+
+### Adaptive Fast production foreground
+
+The current production profile (`foreground_profile: fast`, `pre_scan: false`,
+`external_learner: true`) directly invokes the structured credential and
+contextual name rules, configured dictionaries and custom patterns, plus
+selected structured recognizers for email, IP, IBAN, checksum-valid cards and
+explicitly international phones. It skips NLP artifacts and context
+enhancement. Configured structured filters and thresholds still apply. One
+external MiniLM learner consumes encrypted jobs and enriches the shared
+signature database. Proxies do not run inference. Unknown PII, including
+unrecognized secrets or names, may pass before learning; not every value can
+be learned. See [configuration](configuration.md#adaptive-fast-production-profile).
+
 ## OpenAI Privacy Filter: contextual ML model
 
 [OpenAI's open-source PII model](https://openai.com/index/introducing-openai-privacy-filter/) (1.5B params, 50M active, Apache 2.0). Runs locally via ONNX Runtime (about 900MB, no PyTorch needed).

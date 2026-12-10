@@ -17,6 +17,35 @@ All notable changes to this project are documented here. The format follows
   names, surnames and patronymics in every case form, from pymorphy3's
   dictionary. pymorphy3 and its Russian dictionary are new dependencies.
 
+### Changed
+- Adaptive Fast is the production baseline: mandatory synchronous rules and
+  known signatures, a shared encrypted persistent backlog, and one external
+  MiniLM learner. `PRIVAITE_ADAPTIVE_PRE_SCAN=false` and
+  `PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast` select the deployed configuration.
+  Unknown PII may reach the provider before background learning.
+  The signature LRU defaults to 100 MiB, not an overall process memory limit.
+- Cheap regex candidate gates avoid expensive full-document IBAN and IP
+  scans when they cannot match; the original validator and scoring remain
+  unchanged and unknown upstream pattern definitions fall back safely.
+  IBAN checksum validation runs on candidate-local bounded windows even
+  in credential-heavy text.
+- Signature lookup enumerates only active shapes and deduplicates exact
+  candidates within one scan. Adaptive reuses cached raw rule results across
+  signature revisions while recomputing the merged verdict.
+- Structured credential patterns use necessary-syntax gates; Adaptive reuses
+  raw structured-secret span metadata between detection and propagation.
+  Added 21 curated, pinned Gitleaks provider-key patterns with an offline
+  prefix index and explicit inline API token/secret fields and CLI options.
+- The Fast foreground bypasses the NLP analyzer, retaining structured
+  secrets, contextual names, operator rules, configured dictionaries and
+  selected validated regexes.
+- Suppress the upstream IBAN validation diagnostic that logged candidate values.
+- `adaptive.external_learner`: multiple proxy producers share a single
+  encrypted disk backlog and a read-only signature database. Only the
+  standalone learner consumes jobs and loads MiniLM; capacity/deduplication
+  are transactional across processes, and producers can submit while it is
+  temporarily offline.
+
 ## [0.8.4] - 2026-12-06
 
 ### Added

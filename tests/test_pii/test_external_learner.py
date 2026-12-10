@@ -1,0 +1,143 @@
+import asyncio
+
+import pytest
+
+from privaite.config.schema import PIIConfig
+from privaite.pii.engine import PIIEngine
+from privaite.pii.entity import PIIEntity
+from privaite.pii.learning_service import create_learning_app
+
+
+def config(tmp_path, **overrides):
+    return {
+        "preset": "minilm",
+        "detectors": {"presidio": {"languages": ["en"], "nlp_engine": "blank"}},
+        "adaptive": {
+            "enabled": True,
+            "pre_scan": False,
+            "foreground_profile": "fast",
+            "external_learner": True,
+            "learning": True,
+            "database_read_only": True,
+            "database": str(tmp_path / "db"),
+            "key_file": str(tmp_path / "key"),
+            **overrides,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"pre_scan": True}, {"database_read_only": False}, {"learning": False}, {"enabled": False}],
+)
+def test_external_learner_requires_shared_reader_and_no_pre_scan(tmp_path, override):
+    with pytest.raises(ValueError, match="external learner"):
+        PIIConfig.model_validate(config(tmp_path, **override))
+
+
+def test_external_learner_rejects_unshared_allow_policy(tmp_path):
+    raw = config(tmp_path)
+    raw["allow_list"] = [{"value": "synthetic"}]
+    with pytest.raises(ValueError, match="external learner"):
+        PIIConfig.model_validate(raw)
+
+
+async def test_direct_router_use_one_model_and_shared_durable_queue(tmp_path, monkeypatch):
+    from privaite.pii import detector_minilm
+
+    value = "Sampleword Testword"
+
+    class Model:
+        def __init__(self):
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def initialize(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def detect(self, text, language="en"):
+            self.entered.set()
+            await self.release.wait()
+            if value in text:
+                left = text.index(value)
+                return [PIIEntity("LOCATION", value, left, left + len(value), 0.99, "minilm")]
+            return []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Proxy must not construct its own model")
+
+    monkeypatch.setattr(detector_minilm, "MiniLMDetector", forbidden)
+    model = Model()
+    service = create_learning_app(tmp_path / "db", tmp_path / "key", model=model)
+    async with service.router.lifespan_context(service):
+        direct = PIIEngine(PIIConfig.model_validate(config(tmp_path)))
+        router = PIIEngine(PIIConfig.model_validate(config(tmp_path)))
+        await direct.initialize()
+        await router.initialize()
+        try:
+            assert direct._learner is router._learner is None
+            assert direct.adaptive_stats()["external_learner"] is True
+            text = value + "; password: syntheticPassword123"
+            result, mapping = await asyncio.wait_for(direct.scrub_document(text), 1)
+            assert "syntheticPassword123" not in result and value in result
+            assert direct.restore_document(result, mapping) == text
+            result, _ = await asyncio.wait_for(router.scrub_document(text), 1)
+            assert value in result
+            assert direct.adaptive_stats()["accepted"] == 1
+            assert router.adaptive_stats()["accepted"] == 0
+            assert direct.adaptive_stats()["disk_queue_jobs"] == 1
+            await asyncio.wait_for(model.entered.wait(), 3)
+            model.release.set()
+            await asyncio.wait_for(service.state.learner.drain(), 3)
+            for engine in (direct, router):
+                masked, mapping = await engine.scrub_document(text)
+                assert value not in masked
+                assert engine.restore_document(masked, mapping) == text
+                assert engine.adaptive_stats()["disk_queue_jobs"] == 0
+        finally:
+            model.release.set()
+            await direct.shutdown()
+            await router.shutdown()
+
+
+async def test_different_foreground_coverage_does_not_hide_learner_gap(tmp_path):
+    from privaite.pii.adaptive import AdaptiveLearner, AdaptiveQueueProducer
+    from privaite.pii.learning_queue import DiskLearningQueue
+    from privaite.pii.signatures import SignatureStore
+
+    value = "Sampleword Testword"
+    key = b"k" * 32
+    path = tmp_path / "queue"
+    queue = DiskLearningQueue(path, key)
+    first = AdaptiveQueueProducer(
+        DiskLearningQueue(path, key, producer_only=True), lambda: True, lambda: b"same"
+    )
+    second = AdaptiveQueueProducer(
+        DiskLearningQueue(path, key, producer_only=True), lambda: True, lambda: b"same"
+    )
+
+    class Model:
+        async def detect(self, text, language):
+            return [PIIEntity("LOCATION", text, 0, len(text), 0.99, "minilm")]
+
+        async def shutdown(self):
+            pass
+
+    covered = PIIEntity("LOCATION", value, 0, len(value), 1.0, "rules")
+    with SignatureStore(str(tmp_path / "db"), key) as store:
+        try:
+            assert await first.submit_async(value, "en", [covered])
+            assert await second.submit_async(value, "en", [])
+            assert queue.pending_jobs == 2
+            learner = AdaptiveLearner(store, Model(), (), frozenset(), disk_queue=queue)
+            try:
+                await asyncio.wait_for(learner.drain(), 3)
+                assert store.detect(value)
+            finally:
+                await learner.close()
+        finally:
+            await first.close()
+            await second.close()

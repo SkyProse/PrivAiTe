@@ -11,14 +11,17 @@ endpoint modules.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any, TypeVar
 
+from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from privaite.config.schema import PrivAiTeConfig
-from privaite.pii.engine import PIIBlockedError, UnsupportedContentError
+from privaite.pii.engine import PIIBlockedError, UnsupportedContentError, pre_scan_end
 from privaite.providers.router import ProviderRouter
 from privaite.utils.errors import openai_error, provider_error_response
 
@@ -149,10 +152,28 @@ def validate_model(body: dict, provider_router: ProviderRouter) -> JSONResponse 
     return None
 
 
+@asynccontextmanager
+async def pre_scan_deadline(config: PrivAiTeConfig, request: Request | None) -> AsyncIterator[None]:
+    if not config.pii.adaptive.pre_scan:
+        yield
+        return
+    budget = (
+        10
+        if request is None
+        else request.app.state.pii_engine.pre_scan_budget(request.headers.get("x-session-id"))
+    )
+    token = pre_scan_end.set(asyncio.get_running_loop().time() + budget)
+    try:
+        yield
+    finally:
+        pre_scan_end.reset(token)
+
+
 async def anonymize_or_error(
     anonymize: Callable[[], Awaitable[T]],
     config: PrivAiTeConfig,
     log: logging.Logger,
+    request: Request | None = None,
 ) -> tuple[T | None, JSONResponse | None]:
     """Run an endpoint's anonymization step under the fail-closed error policy.
 
@@ -161,7 +182,8 @@ async def anonymize_or_error(
     ``on_error: "allow"`` opt-out: the caller keeps its ORIGINAL (raw) payload.
     """
     try:
-        return await anonymize(), None
+        async with pre_scan_deadline(config, request):
+            return await anonymize(), None
     except UnsupportedContentError as exc:
         return None, openai_error(str(exc), "invalid_request_error", 400)
     except PIIBlockedError as exc:
@@ -203,6 +225,7 @@ async def resolve_input(
     anonymize: Callable[[], Awaitable[tuple[T, Any]]],
     config: PrivAiTeConfig,
     log: logging.Logger,
+    request: Request | None = None,
 ) -> tuple[T, Any, JSONResponse | None]:
     """Anonymize an endpoint's input under the fail-closed policy, returning
     (input_to_forward, mapping, error). The input is the ``raw`` payload unchanged
@@ -211,7 +234,7 @@ async def resolve_input(
     """
     if not pii_enabled:
         return raw, None, None
-    result, error = await anonymize_or_error(anonymize, config, log)
+    result, error = await anonymize_or_error(anonymize, config, log, request)
     if error is not None:
         return raw, None, error
     if result is None:

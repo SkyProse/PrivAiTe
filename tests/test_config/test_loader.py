@@ -82,6 +82,46 @@ def test_load_from_yaml():
         os.unlink(path)
 
 
+@pytest.mark.parametrize("value, expected", [(None, True), ("false", False), ("true", True)])
+def test_adaptive_pre_scan_env_override(tmp_path, monkeypatch, value, expected):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "pii": {
+                    "preset": "minilm",
+                    "adaptive": {
+                        "enabled": True,
+                        "database": "db",
+                        "key_file": "key",
+                        "pre_scan": True,
+                    },
+                }
+            }
+        )
+    )
+    if value is None:
+        monkeypatch.delenv("PRIVAITE_ADAPTIVE_PRE_SCAN", raising=False)
+    else:
+        monkeypatch.setenv("PRIVAITE_ADAPTIVE_PRE_SCAN", value)
+    assert load_config(path).pii.adaptive.pre_scan is expected
+
+
+def test_adaptive_pre_scan_invalid_environment(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("{}")
+    monkeypatch.setenv("PRIVAITE_ADAPTIVE_PRE_SCAN", "typo")
+    with pytest.raises(ValueError, match="PRIVAITE_ADAPTIVE_PRE_SCAN"):
+        load_config(path)
+
+
+def test_adaptive_pre_scan_false_does_not_enable_adaptive(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text("{}")
+    monkeypatch.setenv("PRIVAITE_ADAPTIVE_PRE_SCAN", "false")
+    assert not load_config(path).pii.adaptive.enabled
+
+
 def test_env_var_interpolation():
     os.environ["TEST_PRIVAITE_KEY"] = "sk-test-123"
 

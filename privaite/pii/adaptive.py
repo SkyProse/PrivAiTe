@@ -1,0 +1,353 @@
+"""Background learning for a local instance."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Literal
+
+from privaite.pii.allow_list import AllowRule
+from privaite.pii.detector_base import PIIDetector
+from privaite.pii.entity import PIIEntity
+from privaite.pii.learning_queue import DiskLearningQueue, Job
+from privaite.pii.signatures import SignatureStore
+
+logger = logging.getLogger(__name__)
+
+
+def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int], ...]) -> bool:
+    """A prior job covers every current gap if all its covered spans remain."""
+    index = 0
+    for left, right in previous:
+        while index < len(current) and current[index][1] <= left:
+            index += 1
+        if index == len(current) or current[index][0] > left or current[index][1] < right:
+            return False
+    return True
+
+
+class AdaptiveQueueProducer:
+    """Submit encrypted work to a different process; never load or run a model."""
+
+    def __init__(
+        self,
+        queue: DiskLearningQueue,
+        learning_enabled: Callable[[], bool],
+        settings: Callable[[], bytes],
+    ) -> None:
+        self.queue = queue
+        self._learning_enabled = learning_enabled
+        self._settings = settings
+        self._submitted: OrderedDict[tuple[bytes, bytes], tuple[tuple[int, int], ...]] = (
+            OrderedDict()
+        )
+        self.accepted = self.dropped = self.errors = 0
+
+    async def submit_async(
+        self, text: str, language: str, effective_spans: Sequence[PIIEntity]
+    ) -> bool:
+        if not self._learning_enabled():
+            return False
+        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        digest = self.queue.digest(text, language, coverage)
+        # A signature commit may extend coverage on an exact replay. The
+        # previous job already learns all those gaps. Retain only a bounded
+        # number of offsets per memo entry; big coverage sets use exact hashes.
+        remember_spans = len(coverage) <= 64
+        key = (self.queue.digest(text, language) if remember_spans else digest, self._settings())
+        previous = self._submitted.get(key)
+        if previous is not None and (not remember_spans or _covers(coverage, previous)):
+            self._submitted.move_to_end(key)
+            return False
+        try:
+            result = await asyncio.to_thread(self.queue.put, text, language, coverage, digest)
+        except Exception:
+            self.errors += 1
+            self.dropped += 1
+            logger.warning("Adaptive learning queue write failed")
+            return False
+        if result == "full":
+            self.dropped += 1
+            return False
+        self._submitted[key] = coverage if remember_spans else ()
+        if len(self._submitted) > 4096:
+            self._submitted.popitem(last=False)
+        if result == "accepted":
+            self.accepted += 1
+            return True
+        return False
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "accepted": self.accepted,
+            "dropped": self.dropped,
+            "errors": self.errors,
+            "pending_bytes": self.queue.pending_bytes,
+            "disk_queue_jobs": self.queue.pending_jobs,
+            "disk_queue_budget": self.queue.max_bytes,
+        }
+
+    async def close(self) -> None:
+        self._submitted.clear()
+        await asyncio.to_thread(self.queue.close)
+
+
+class AdaptiveLearner:
+    def __init__(
+        self,
+        store: SignatureStore,
+        model: PIIDetector,
+        rules: Sequence[AllowRule],
+        protected: frozenset[str],
+        *,
+        queue_bytes: int = 4 * 1024 * 1024,
+        disk_queue: DiskLearningQueue | None = None,
+        lock: asyncio.Lock | None = None,
+        learning_enabled: Callable[[], bool] = lambda: True,
+        detect_model: Callable[[str, str], Awaitable[list[PIIEntity]]] | None = None,
+        settings: Callable[[], bytes] | None = None,
+    ) -> None:
+        self.store = store
+        self.model = model
+        self.rules = rules
+        self.protected = protected
+        self._lock = lock
+        self._learning_enabled = learning_enabled
+        self._detect_model = detect_model
+        self._settings = settings
+        self._budget = queue_bytes
+        self._disk_queue = disk_queue
+        self._wake = asyncio.Event()
+        self._queue: asyncio.Queue[Job | None] = asyncio.Queue()
+        self._salt = os.urandom(32)
+        self._pending: set[bytes] = set()
+        self._learned_jobs: OrderedDict[tuple[bytes, bytes | None], None] = OrderedDict()
+        self._pending_bytes = 0
+        self.accepted = self.dropped = self.errors = self.learned = self.unsearchable = 0
+        self._closed = False
+        self._worker = asyncio.create_task(self._run_disk() if disk_queue else self._run())
+
+    @property
+    def pending_bytes(self) -> int:
+        return self._disk_queue.pending_bytes if self._disk_queue else self._pending_bytes
+
+    def stats(self) -> dict[str, int]:
+        stats = {
+            "accepted": self.accepted,
+            "dropped": self.dropped,
+            "errors": self.errors,
+            "learned": self.learned,
+            "unsearchable": self.unsearchable,
+            "pending_bytes": self.pending_bytes,
+        }
+        if self._disk_queue is not None:
+            stats["disk_queue_jobs"] = self._disk_queue.pending_jobs
+            stats["disk_queue_budget"] = self._disk_queue.max_bytes
+        return stats
+
+    async def submit_async(
+        self, text: str, language: str, effective_spans: Sequence[PIIEntity]
+    ) -> bool:
+        """Durably queue the job without waiting for a model run."""
+        return await self.enqueue(text, language, effective_spans) == "accepted"
+
+    async def enqueue(
+        self, text: str, language: str, effective_spans: Sequence[PIIEntity]
+    ) -> Literal["accepted", "duplicate", "full", "unavailable"]:
+        disk = self._disk_queue
+        if disk is None:
+            dropped = self.dropped
+            if self.submit(text, language, effective_spans):
+                return "accepted"
+            return "full" if self.dropped != dropped else "duplicate"
+        if self._closed or self._worker.done() or not self._learning_enabled():
+            return "unavailable"
+        key = disk.digest(text, language)
+        settings = self._settings() if self._settings else None
+        if (key, settings) in self._learned_jobs:
+            return "duplicate"
+        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        try:
+            result = await asyncio.to_thread(disk.put, text, language, coverage, key)
+        except Exception:
+            self.errors += 1
+            self.dropped += 1
+            logger.warning("Adaptive learning queue write failed")
+            return "unavailable"
+        if result == "full":
+            self.dropped += 1
+        if result != "accepted":
+            return result
+        self.accepted += 1
+        self._wake.set()
+        return "accepted"
+
+    def submit(
+        self,
+        text: str,
+        language: str,
+        effective_spans: Sequence[PIIEntity],
+        *,
+        refill_detection: bool = False,
+    ) -> bool:
+        if self._disk_queue is not None:
+            raise RuntimeError("Disk learning queue requires async submission")
+        if self._closed or not self._learning_enabled():
+            return False
+        # Account for Unicode storage conservatively, span offsets and queue overhead.
+        cost = 512 + 4 * (len(text) + len(language)) + 128 * len(effective_spans)
+        if cost + self.pending_bytes > self._budget:
+            self.dropped += 1
+            return False
+        digest = hashlib.blake2b(key=self._salt, digest_size=32)
+        digest.update(language.encode())
+        digest.update(b"\0")
+        digest.update(text.encode())
+        key = digest.digest()
+        if key in self._pending:
+            return False
+        if not refill_detection:
+            settings = self._settings() if self._settings else None
+            if (key, settings) in self._learned_jobs:
+                return False
+        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        self._pending.add(key)
+        self._pending_bytes += cost
+        self.accepted += 1
+        self._queue.put_nowait((text, language, coverage, key, cost))
+        return True
+
+    async def _analyze(self, job: Job) -> bool:
+        text, language, coverage, key, cost = job
+        try:
+            detect = self._detect_model or self.model.detect
+            if self._lock is None:
+                settings = self._settings() if self._settings else None
+                entities = await detect(text, language)
+            else:
+                async with self._lock:
+                    if not self._learning_enabled():
+                        return False
+                    settings = self._settings() if self._settings else None
+                    entities = await detect(text, language)
+            if not self._learning_enabled() or (
+                self._settings is not None and settings != self._settings()
+            ):
+                return False
+            # A cache refill may need detection again, but not the same learning work.
+            learned_key = (key, settings)
+            if learned_key in self._learned_jobs:
+                return True
+            gaps = []
+            for entity in entities:
+                start = entity.start
+                for left, right in coverage:
+                    if right <= start:
+                        continue
+                    if left > start:
+                        break
+                    start = max(start, right)
+                    if start >= entity.end:
+                        break
+                if start >= entity.end:
+                    continue
+                if any(
+                    rule.allows(entity.entity_type, text[entity.start : entity.end], self.protected)
+                    for rule in self.rules
+                ):
+                    continue
+                gaps.append(entity)
+            inserted, unsearchable = self.store.learn_gaps(text, gaps)
+            self.learned += inserted
+            self.unsearchable += unsearchable
+            self._learned_jobs[learned_key] = None
+            if len(self._learned_jobs) > 4096:
+                self._learned_jobs.popitem(last=False)
+            return True
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            self.errors += 1
+            logger.warning("Adaptive background detection cancelled")
+            return False
+        except Exception:
+            self.errors += 1
+            logger.warning("Adaptive background detection failed")
+            return False
+
+    async def _run(self) -> None:
+        while True:
+            job = await self._queue.get()
+            try:
+                if job is None:
+                    return
+                await self._analyze(job)
+            finally:
+                if job is not None:
+                    self._pending.remove(job[3])
+                    self._pending_bytes -= job[4]
+                self._queue.task_done()
+                del job
+
+    async def _run_disk(self) -> None:
+        disk = self._disk_queue
+        assert disk is not None
+        while not self._closed:
+            self._wake.clear()
+            try:
+                if self._learning_enabled():
+                    job = await asyncio.to_thread(disk.get)
+                    if job is not None:
+                        try:
+                            if await self._analyze(job):
+                                await asyncio.to_thread(disk.ack, job[3])
+                            else:
+                                await asyncio.to_thread(disk.retry, job[3])
+                        finally:
+                            del job
+                        continue
+            except Exception:
+                self.errors += 1
+                logger.warning("Adaptive learning queue read or update failed")
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=1)
+            except TimeoutError:
+                pass
+
+    async def drain(self) -> None:
+        if self._disk_queue is not None:
+            while self._disk_queue.pending_jobs:
+                if self._worker.done():
+                    raise RuntimeError("Adaptive learner unavailable")
+                await asyncio.sleep(0.05)
+        else:
+            await self._queue.join()
+
+    async def close(self, *, shutdown_model: bool = True) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._disk_queue is not None:
+                self._wake.set()
+            else:
+                while not self._queue.empty():
+                    job = self._queue.get_nowait()
+                    if job is not None:
+                        self._pending.remove(job[3])
+                        self._pending_bytes -= job[4]
+                    self._queue.task_done()
+                    del job
+                self._queue.put_nowait(None)
+        try:
+            await self._worker
+        finally:
+            if self._disk_queue is not None:
+                self._disk_queue.close()
+                self._disk_queue = None
+            self._learned_jobs.clear()
+            if shutdown_model:
+                await self.model.shutdown()

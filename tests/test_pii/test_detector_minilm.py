@@ -6,7 +6,9 @@ pinned. A fake tokenizer and fake logits stand in for the model."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -152,6 +154,44 @@ async def test_a_name_in_the_overlap_is_reported_once():
 
 
 @pytest.mark.asyncio
+async def test_parallel_windows_preserve_order_and_span_boundaries():
+    detector, logits = _detector(onnx_window_workers=2)
+    words = [f"w{i}" for i in range(400)]
+    words[253:255] = ["NameA", "Name2B"]
+    overlap = threading.Barrier(2, timeout=5)
+
+    def concurrent_logits(ids):
+        overlap.wait()
+        return logits(ids)
+
+    detector._logits = concurrent_logits
+    try:
+        entities = await detector.detect(" ".join(words))
+        assert [(e.text, e.entity_type) for e in entities] == [("NameA Name2B", "PERSON")]
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_parallel_window_failure_is_not_partial_detection():
+    detector, logits = _detector(onnx_window_workers=2)
+    overlap = threading.Barrier(2, timeout=5)
+
+    def failing_logits(ids):
+        overlap.wait()
+        if ids[1] == 1:
+            raise RuntimeError("window failed")
+        return logits(ids)
+
+    detector._logits = failing_logits
+    try:
+        with pytest.raises(RuntimeError, match="window failed"):
+            await detector.detect(" ".join(f"w{i}" for i in range(400)))
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_empty_and_blank_text_yield_nothing():
     detector, logits = _detector()
 
@@ -190,26 +230,127 @@ async def test_text_the_tokenizer_skipped_blocks_instead_of_passing_unscanned():
 
 
 @pytest.mark.asyncio
-async def test_identical_windows_are_computed_once_per_scrub():
-    detector, logits = _detector()
-    block = " ".join(f"w{i}" for i in range(254))
+@pytest.mark.parametrize("workers", [1, 4])
+async def test_identical_windows_are_computed_once_per_scrub(workers):
+    detector, logits = _detector(onnx_window_workers=workers)
+    block = " ".join(f"w{i}" for i in range(400))
 
-    await detector.detect(block)
-    await detector.detect(block)
-    calls_without_scope = len(logits.calls)
-
-    from privaite.pii.window_cache import inference_request
-
-    @inference_request
-    async def scrub() -> None:
+    try:
         await detector.detect(block)
         await detector.detect(block)
+        calls_without_scope = len(logits.calls)
 
-    logits.calls.clear()
-    await scrub()
+        from privaite.pii.window_cache import inference_request
 
-    assert calls_without_scope == 2
-    assert len(logits.calls) == 1
+        @inference_request
+        async def scrub() -> None:
+            await detector.detect(block)
+            await detector.detect(block)
+
+        logits.calls.clear()
+        await scrub()
+
+        assert calls_without_scope == 4
+        assert len(logits.calls) == 2
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workers", [1, 4])
+async def test_shared_windows_reuse_predictions_with_live_offsets(workers):
+    detector, logits = _detector(onnx_window_workers=workers, shared_window_cache_max_windows=1024)
+    try:
+        assert [(e.text, e.start) for e in await detector.detect("hello NameA")] == [("NameA", 6)]
+        assert [(e.text, e.start) for e in await detector.detect("  hello NameA")] == [("NameA", 8)]
+        assert len(logits.calls) == 1
+        assert [(e.text, e.start) for e in await detector.detect("hello NameB")] == [("NameB", 6)]
+        assert len(logits.calls) == 2
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shared_windows_are_not_shared_between_models():
+    first, _ = _detector(shared_window_cache_max_windows=1024)
+    second, logits = _detector(shared_window_cache_max_windows=1024)
+    try:
+        await first.detect("NameA")
+        # Both independent fake tokenizers assign the same ID to their first word.
+        assert await second.detect("ordinary") == []
+        assert len(logits.calls) == 1
+    finally:
+        await first.shutdown()
+        await second.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shared_windows_do_not_cache_failed_inference():
+    detector, logits = _detector(shared_window_cache_max_windows=1024)
+
+    def fail(ids):
+        raise RuntimeError("inference failed")
+
+    detector._logits = fail
+    try:
+        with pytest.raises(RuntimeError, match="inference failed"):
+            await detector.detect("NameA")
+        detector._logits = logits
+        assert [e.text for e in await detector.detect("NameA")] == ["NameA"]
+        assert len(logits.calls) == 1
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workers", [1, 4])
+async def test_shared_windows_do_not_cache_incomplete_predictions(workers):
+    detector, logits = _detector(onnx_window_workers=workers, shared_window_cache_max_windows=1024)
+    detector._logits = lambda ids: logits(ids)[:-1]
+    try:
+        with pytest.raises(RuntimeError, match="prediction dimensions"):
+            await detector.detect("NameA NameB")
+        detector._logits = logits
+        assert [e.text for e in await detector.detect("NameA NameB")] == ["NameA", "NameB"]
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_engine_clears_shared_predictions_before_other_detectors_shutdown():
+    detector, _ = _detector(shared_window_cache_max_windows=1024)
+
+    class FailingDetector:
+        async def shutdown(self):
+            raise RuntimeError("shutdown failed")
+
+    engine = PIIEngine(PIIConfig())
+    engine.detectors = [FailingDetector(), detector]
+    try:
+        await detector.detect("NameA")
+        assert detector._shared_window_cache._entries
+        with pytest.raises(RuntimeError, match="shutdown failed"):
+            await engine.shutdown()
+        assert not detector._shared_window_cache._entries
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_parallel_identical_windows_are_computed_once():
+    detector, logits = _detector(onnx_window_workers=2)
+    entered = threading.Event()
+
+    def slow_logits(ids):
+        entered.wait(timeout=0.1)
+        return logits(ids)
+
+    detector._logits = slow_logits
+    try:
+        assert await detector.detect(" ".join(["NameA"] * 444))
+        assert len(logits.calls) == 1
+    finally:
+        await detector.shutdown()
 
 
 @pytest.mark.asyncio
@@ -295,6 +436,29 @@ def test_invalid_onnx_thread_budget_is_refused(value):
         MiniLMDetectorConfig(onnx_intra_op_num_threads=value)
 
 
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_invalid_window_worker_count_is_refused(value):
+    with pytest.raises(ValidationError):
+        MiniLMDetectorConfig(onnx_window_workers=value)
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5])
+def test_invalid_shared_window_capacity_is_refused(value):
+    with pytest.raises(ValidationError):
+        MiniLMDetectorConfig(shared_window_cache_max_windows=value)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_invalid_shared_window_ttl_is_refused(value):
+    with pytest.raises(ValidationError):
+        MiniLMDetectorConfig(shared_window_cache_ttl_seconds=value)
+
+
+def test_shared_windows_require_deduplication():
+    with pytest.raises(ValidationError):
+        MiniLMDetectorConfig(deduplicate_windows=False, shared_window_cache_max_windows=1024)
+
+
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
@@ -322,7 +486,15 @@ def _fake_loading(monkeypatch, tmp_path, *, cached: bool = True) -> dict:
     monkeypatch.setitem(sys.modules, "transformers", transformers)
 
     ort = types.ModuleType("onnxruntime")
-    ort.SessionOptions = types.SimpleNamespace  # type: ignore[attr-defined]
+
+    class Options(types.SimpleNamespace):
+        def __init__(self):
+            self.entries = {}
+
+        def add_session_config_entry(self, key, value):
+            self.entries[key] = value
+
+    ort.SessionOptions = Options  # type: ignore[attr-defined]
     ort.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)  # type: ignore[attr-defined]
 
     class Session:
@@ -370,6 +542,98 @@ async def test_onnx_thread_budget(monkeypatch, tmp_path, backend, threads):
     options = detector._runner.options
     assert getattr(options, "intra_op_num_threads", 0) == (threads or 0)
     assert getattr(options, "inter_op_num_threads", 0) == (1 if threads else 0)
+    assert options.entries == {}
+
+
+@pytest.mark.asyncio
+async def test_onnx_spinning_can_be_disabled(monkeypatch, tmp_path):
+    _fake_loading(monkeypatch, tmp_path)
+    detector = MiniLMDetector(MiniLMDetectorConfig(onnx_allow_spinning=False))
+    await detector.initialize()
+    try:
+        assert detector._runner.options.entries == {
+            "session.intra_op.allow_spinning": "0",
+            "session.inter_op.allow_spinning": "0",
+        }
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_parallel_detector_can_be_reinitialized(monkeypatch, tmp_path):
+    _fake_loading(monkeypatch, tmp_path)
+    detector = MiniLMDetector(MiniLMDetectorConfig(onnx_window_workers=2))
+    await detector.initialize()
+    await detector.shutdown()
+    await detector.initialize()
+    try:
+        assert await detector.detect("ordinary text") == []
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_is_cleared_on_shutdown_and_recreated_on_initialize(
+    monkeypatch, tmp_path
+):
+    _fake_loading(monkeypatch, tmp_path)
+    detector = MiniLMDetector(MiniLMDetectorConfig(shared_window_cache_max_windows=1024))
+    await detector.initialize()
+    await detector.detect("ordinary")
+    old_cache = detector._shared_window_cache
+    assert old_cache._entries
+    await detector.shutdown()
+    assert not old_cache._entries
+    old_cache.put(b"late", ((0,), (1.0,)))
+    assert not old_cache._entries
+    await detector.initialize()
+    try:
+        await detector.detect("ordinary")
+        assert detector._shared_window_cache._entries
+        assert not old_cache._entries
+    finally:
+        await detector.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_inference_cannot_fill_a_reinitialized_cache(monkeypatch, tmp_path):
+    _fake_loading(monkeypatch, tmp_path)
+    detector = MiniLMDetector(MiniLMDetectorConfig(shared_window_cache_max_windows=1024))
+    await detector.initialize()
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    logits = detector._logits
+    run_inference = detector._run_inference
+
+    def slow_logits(ids):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return logits(ids)
+
+    def tracked_inference(*args):
+        try:
+            return run_inference(*args)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    detector._logits = slow_logits
+    monkeypatch.setattr(detector, "_run_inference", tracked_inference)
+    task = asyncio.create_task(detector.detect(" ".join(f"w{i}" for i in range(400))))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await detector.shutdown()
+        await detector.initialize()
+        release.set()
+        await asyncio.wait_for(finished.wait(), 5)
+        assert not detector._shared_window_cache._entries
+    finally:
+        release.set()
+        await detector.shutdown()
 
 
 @pytest.mark.asyncio

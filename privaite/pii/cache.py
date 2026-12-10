@@ -19,7 +19,10 @@ CachedSpan = tuple[int, int, str, float, str]
 # entry let through, and the detections that kept a listed value redacted (both
 # empty without pii.allow_list). All value-free; the last two exist so that
 # /v1/pii/inspect stays exact on a cache hit.
-CachedDetection = tuple[tuple[CachedSpan, ...], tuple[CachedSpan, ...], tuple[CachedSpan, ...]]
+# Fourth group: eligible original model spans for optional Adaptive learning.
+CachedDetection = tuple[
+    tuple[CachedSpan, ...], tuple[CachedSpan, ...], tuple[CachedSpan, ...], tuple[CachedSpan, ...]
+]
 
 
 def spans_from_entities(entities: Iterable[PIIEntity]) -> tuple[CachedSpan, ...]:

@@ -2,6 +2,9 @@
 # In particular a local config/privaite.yaml could pin a different preset; the
 # container should fall back to the schema defaults (onnx) unless you mount a config.
 config/privaite.yaml
+local/adaptive/
+**/*.learning-queue.sqlite3*
+*.learning-queue.sqlite3*
 .venv/
 .venv*/
 __pycache__/

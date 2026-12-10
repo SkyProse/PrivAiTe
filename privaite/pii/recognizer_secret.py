@@ -1,25 +1,46 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 from presidio_analyzer import RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts
 
 from privaite.pii.boundaries import ENV_LINE_PREFIX
-from privaite.pii.recognizer_base import RegexSpanRecognizer
+from privaite.pii.cache import DetectionCache
+from privaite.pii.recognizer_base import RegexSpanRecognizer, SpanSpec
+from privaite.pii.recognizer_gitleaks import curated_gitleaks_catalog
 
 # Deliberately explicit field names: a generic "key" or an entropy threshold
 # would hide identifiers, source code, and ordinary diagnostic text. Bounded
 # prefixes cover environment variables such as SERVICE_API_KEY without an
 # unbounded backtracking search through long log lines.
-_FIELD = (
-    r"(?:[a-z][a-z0-9_]{0,63}_)?"
+_FIELD_SUFFIX = (
     r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"client[_-]?secret|password|passwd|passphrase|smtp[_-]?secret|presented[_-]?key)"
 )
+_OPAQUE_API_SUFFIX = r"api[_-]?(?:token|secret)"
+_FIELD_PREFIX = r"(?:[a-z][a-z0-9_]{0,63}_)?"
+_FIELD = _FIELD_PREFIX + _FIELD_SUFFIX
+_OPAQUE_API_FIELD = _FIELD_PREFIX + _OPAQUE_API_SUFFIX
+# Necessity gates use the vocabulary of the full patterns, never an
+# independent (and potentially incomplete) keyword list.
+_FIELD_CUE = re.compile(_FIELD_SUFFIX + "|" + _OPAQUE_API_SUFFIX, re.IGNORECASE)
+_AUTH_CUE = re.compile("authorization", re.IGNORECASE)
+_PEM_CUE = re.compile("-----BEGIN ", re.IGNORECASE)
+_SECRET_CACHE_COMPONENT = b"structured-secret-raw-v1"
 _ASSIGNMENT = (
     r"(?<![\w.-])(?:\"" + _FIELD + r"\"|'" + _FIELD + r"'|(?P<name>" + _FIELD + r"))"
     r"[ \t]*[:=][ \t]*"
+)
+_OPAQUE_API_ASSIGNMENT = (
+    r"(?<![\w.-])(?:\""
+    + _OPAQUE_API_FIELD
+    + r"\"|'"
+    + _OPAQUE_API_FIELD
+    + r"'|(?P<name>"
+    + _OPAQUE_API_FIELD
+    + r"))[ \t]*[:=][ \t]*"
 )
 # .env files and shell exports declare a credential as an upper-case name at the
 # start of a line. TOKEN, SECRET and KEY are too common as plain identifiers to
@@ -58,6 +79,8 @@ _KNOWN_KEY = (
     r"|tvly-(?:dev-|prod-)?[A-Za-z0-9]{32,}"
     r"|gsk_[A-Za-z0-9]{52}"
     r"|nvapi-[A-Za-z0-9_-]{64}"
+    r"|npm_[A-Za-z0-9]{36}"
+    r"|pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}"
     r")(?![A-Za-z0-9_-])"
 )
 # A private key travels as an armored block. The whole block is the value, armor
@@ -92,7 +115,7 @@ _AUTH_HEADER = r"\bauthorization[\"']?\]?[ \t]*[:=,][ \t]*[\"']?"
 # the option is called.
 _CLI_NAME = (
     r"(?<![\w.-])--(?:[a-z][a-z0-9]{0,31}[_-]){0,3}"
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"(?:api[_-]?(?:key|token|secret)|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
     r"client[_-]?secret|password|passwd|mot-de-passe)"
 )
 _CLI_EQUALS = _CLI_NAME + r"[ \t]*=[ \t]*"
@@ -203,43 +226,81 @@ class StructuredSecretRecognizer(RegexSpanRecognizer):
     field names still need model detection or operator custom patterns).
     """
 
-    def __init__(self, supported_language: str = "en") -> None:
+    def __init__(
+        self, supported_language: str = "en", *, span_cache: DetectionCache | None = None
+    ) -> None:
         super().__init__(
             supported_entities=["SECRET"],
             supported_language=supported_language,
             name="StructuredSecretRecognizer",
         )
+        self._span_cache = span_cache
+        self._gitleaks = curated_gitleaks_catalog()
         patterns = [
-            _ASSIGNMENT + r'"' + _NOT_QUOTED_REFERENCE + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
-            _ASSIGNMENT + r"'" + _NOT_QUOTED_REFERENCE + r"(?P<value>(?:[^'\\\r\n]|\\[^\r\n])+)'",
+            (
+                "field",
+                _ASSIGNMENT
+                + r'"'
+                + _NOT_QUOTED_REFERENCE
+                + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
+            ),
+            (
+                "field",
+                _ASSIGNMENT
+                + r"'"
+                + _NOT_QUOTED_REFERENCE
+                + r"(?P<value>(?:[^'\\\r\n]|\\[^\r\n])+)'",
+            ),
             # Unquoted values end at whitespace. Commas, semicolons and braces
             # may be password characters: trimming them would leave a fragment
             # exposed. Use quoted values to disambiguate structural delimiters.
             # Do not start this alternative inside an unterminated quote.
-            _ASSIGNMENT + _NOT_CODE + _NOT_FORWARDED + r"(?P<value>[^\s\"'`]+)",
+            ("field", _ASSIGNMENT + _NOT_CODE + _NOT_FORWARDED + r"(?P<value>[^\s\"'`]+)"),
+            # API_TOKEN/API_SECRET are specific credential fields even
+            # inline. Unlike password literals, their value must be opaque;
+            # generic TOKEN/SECRET/KEY remain line-start rules only.
+            (
+                "field",
+                _OPAQUE_API_ASSIGNMENT
+                + r"[\"']?"
+                + _NOT_CODE
+                + _NOT_FORWARDED
+                + r"(?P<value>"
+                + _OPAQUE
+                + r")",
+            ),
             # RFC-style URI userinfo. Restrict delimiters so a later email or
             # another URL cannot be mistaken for the password's closing @. The
             # user name can be empty: redis://:password@host is the usual form.
-            r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/:@?#\"'<>]*:"
-            r"(?!(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%)@)"
-            r"(?P<value>[^\s/@?#\"'<>]+)@",
-            _ENV_LINE + _ENV_NAME + r"[\"']?(?P<value>" + _OPAQUE + r")",
-            _ENV_LINE
-            + _ENV_PASSWORD
-            + r'"'
-            + _NOT_QUOTED_REFERENCE
-            + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
-            _ENV_LINE + _ENV_PASSWORD + r"'" + _NOT_QUOTED_REFERENCE + r"(?P<value>[^'\r\n]+)'",
-            _ENV_LINE + _ENV_PASSWORD + _NOT_CODE + r"(?P<value>[^\s\"'`]+)",
-            r"(?P<value>" + _KNOWN_KEY + r")",
-            _AUTH_HEADER + r"bearer[ \t]+(?P<value>[a-z0-9._~+/-]+={0,2})",
-            _AUTH_HEADER + r"basic[ \t]+(?P<value>[a-z0-9+/]{8,}={0,2})(?![a-z0-9+/=])",
-            r"(?P<value>" + _PEM_BLOCK + r")",
-            r"(?P<value>" + _PEM_TRUNCATED + r")",
-            r"(?P<value>" + _JWT + r")",
+            (
+                "uri",
+                r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/:@?#\"'<>]*:"
+                r"(?!(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%)@)"
+                r"(?P<value>[^\s/@?#\"'<>]+)@",
+            ),
+            ("env", _ENV_LINE + _ENV_NAME + r"[\"']?(?P<value>" + _OPAQUE + r")"),
+            (
+                "env",
+                _ENV_LINE
+                + _ENV_PASSWORD
+                + r'"'
+                + _NOT_QUOTED_REFERENCE
+                + r'(?P<value>(?:[^"\\\r\n]|\\[^\r\n])+)"',
+            ),
+            (
+                "env",
+                _ENV_LINE + _ENV_PASSWORD + r"'" + _NOT_QUOTED_REFERENCE + r"(?P<value>[^'\r\n]+)'",
+            ),
+            ("env", _ENV_LINE + _ENV_PASSWORD + _NOT_CODE + r"(?P<value>[^\s\"'`]+)"),
+            ("provider", r"(?P<value>" + _KNOWN_KEY + r")"),
+            ("auth", _AUTH_HEADER + r"bearer[ \t]+(?P<value>[a-z0-9._~+/-]+={0,2})"),
+            ("auth", _AUTH_HEADER + r"basic[ \t]+(?P<value>[a-z0-9+/]{8,}={0,2})(?![a-z0-9+/=])"),
+            ("pem", r"(?P<value>" + _PEM_BLOCK + r")"),
+            ("pem", r"(?P<value>" + _PEM_TRUNCATED + r")"),
+            ("jwt", r"(?P<value>" + _JWT + r")"),
         ]
         self._specs = [
-            (re.compile(pattern, re.IGNORECASE), "SECRET", 0.85, "value") for pattern in patterns
+            (re.compile(pattern, re.IGNORECASE), "SECRET", 0.85, "value") for _, pattern in patterns
         ]
         self._cli_specs = [
             re.compile(pattern, re.IGNORECASE)
@@ -257,6 +318,29 @@ class StructuredSecretRecognizer(RegexSpanRecognizer):
             )
         ]
         self._specs.extend((pattern, "SECRET", 0.85, "value") for pattern in self._cli_specs)
+        # Groups correspond to the pattern families above. All guards below
+        # are necessary syntax, not heuristics, and leave the regex unchanged.
+        self._groups = [family for family, _ in patterns] + ["cli"] * len(self._cli_specs)
+
+    def _specs_for(self, text: str) -> Iterable[SpanSpec]:
+        active = {"provider"}
+        if (":" in text or "=" in text) and _FIELD_CUE.search(text):
+            active.add("field")
+        if "://" in text:
+            active.add("uri")
+        if "=" in text:
+            active.add("env")
+        if _AUTH_CUE.search(text):
+            active.add("auth")
+        if _PEM_CUE.search(text):
+            active.add("pem")
+        if "eyJ" in text:
+            active.add("jwt")
+        if "--" in text:
+            active.add("cli")
+        return (
+            spec for family, spec in zip(self._groups, self._specs, strict=True) if family in active
+        )
 
     def _cli_literal_results(
         self,
@@ -292,8 +376,34 @@ class StructuredSecretRecognizer(RegexSpanRecognizer):
     def analyze(
         self, text: str, entities: list[str], nlp_artifacts: NlpArtifacts | None = None
     ) -> list[RecognizerResult]:
+        cache = self._span_cache
+        key = None
+        if cache is not None:
+            # The secret rules are language-neutral. Reuse pristine raw spans
+            # between registry detection and the engine's propagation pass.
+            key = cache.key(text, "", _SECRET_CACHE_COMPONENT)
+            hit = cache.get(key)
+            if hit is not None:
+                return [
+                    RecognizerResult(entity_type=kind, start=start, end=end, score=score)
+                    for start, end, kind, score, _ in hit[0]
+                ]
+        results = self._analyze_uncached(text, entities, nlp_artifacts)
+        if cache is not None and key is not None:
+            # Presidio may mutate result scores/metadata. Never cache objects,
+            # values or mapping state; reconstruct from offsets on each use.
+            spans = tuple(
+                (r.start, r.end, r.entity_type, r.score, "structured_secret") for r in results
+            )
+            cache.put(key, (spans, (), (), ()))
+        return results
+
+    def _analyze_uncached(
+        self, text: str, entities: list[str], nlp_artifacts: NlpArtifacts | None = None
+    ) -> list[RecognizerResult]:
         results = super().analyze(text, entities, nlp_artifacts)
-        if _CLI_PREFIX.search(text) is None:
+        results.extend(self._gitleaks.detect(text))
+        if "--" not in text or _CLI_PREFIX.search(text) is None:
             return results
         results.extend(self._cli_literal_results(text))
         # Decoded spans can contain a partial raw-text match or duplicate its span.

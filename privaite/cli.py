@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
+from typing import BinaryIO
 
 import click
 import uvicorn
@@ -95,6 +97,44 @@ def verify_command(preset: str, as_json: bool) -> None:
         click.echo(format_report(result))
 
     raise SystemExit(0 if result.ok else 1)
+
+
+@main.command("adaptive-import")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+@click.option("--cutoff", required=True, type=int)
+@click.argument("input_file", type=click.File("rb"), default="-")
+@click.pass_context
+def adaptive_import_command(
+    ctx: click.Context,
+    database: Path,
+    key_file: Path,
+    cutoff: int,
+    input_file: BinaryIO,
+) -> None:
+    """Import earlier sessions into a NEW database; run without network access."""
+    import asyncio
+    import json
+
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    from privaite.pii.adaptive_import import import_records
+
+    try:
+        assert ctx.parent is not None
+        config = load_config(ctx.parent.params["config_path"])
+        result = asyncio.run(
+            import_records(
+                config.pii,
+                input_file,
+                database=database,
+                key_file=key_file,
+                cutoff=cutoff,
+            )
+        )
+    except Exception:
+        raise click.ClickException("Adaptive import failed; do not promote its database") from None
+    click.echo(json.dumps(result))
 
 
 if __name__ == "__main__":

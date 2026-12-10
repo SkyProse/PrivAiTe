@@ -29,7 +29,15 @@ This is [danielabelski/PrivAiTe](https://github.com/danielabelski/PrivAiTe), a f
 - **Name propagation** (`pii.propagate_names`): a name found once is masked wherever the rest of the request repeats it, and each of its words too.
 - **No control character blocks a request.** The MiniLM tokenizer dropped terminal control characters (colours, progress bars), and the coverage check then answered 500 to the whole request.
 
-Measured on our setup with the `minilm` preset on CPU (int8): 20,000 new characters are scrubbed in about 0.7 s and 100,000 in about 3.5 s, against 4.5 s and 19 s with the default `onnx` preset; text already seen in a session comes from the detection cache in under 0.1 s. Every push to `main` builds and smoke-tests this fork's image and publishes it as `ghcr.io/danielabelski/privaite:main` (also tagged `sha-<commit>`, amd64). The fork publishes no PyPI package, and the install commands below fetch upstream's image and package: use the image above, or build from source with `pip install -e .`.
+Every push to `main` builds and smoke-tests this fork's image and publishes it as `ghcr.io/danielabelski/privaite:main` (also tagged `sha-<commit>`, amd64). The fork publishes no PyPI package, and the install commands below fetch upstream's image and package: use the image above, or build from source with `pip install -e .`.
+
+**Production baseline:** Adaptive Fast uses synchronous secret/name rules,
+configured structured recognizers, custom patterns and known signatures, with
+one external MiniLM learner and a shared encrypted disk queue. The accepted
+8-agent × 350,000-token synthetic canary measured maximum upstream delays of
+12.97 s cold and 3.97 s on exact replay. See the [production configuration](https://github.com/crp4222/PrivAiTe/blob/main/docs/configuration.md#adaptive-fast-production-profile).
+Unknown values may pass before learning; the measured fixture coverage does
+not guarantee detection of every credential or PII value.
 
 ## See it work in one command, no API key
 

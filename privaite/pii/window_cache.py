@@ -1,9 +1,9 @@
-"""Bounded ONNX prediction reuse during one scrub operation, never across users.
+"""Bounded prediction reuse within a scrub, or across requests by explicit opt-in.
 
 Keys hash the exact model inputs with a fresh salt. Values are token detection
 labels and scores, not input token IDs, text, logits, offsets or reversible maps.
-Offsets are always taken from the current text. Nested engine/gateway calls share
-one scope; concurrent requests have separate scopes, including in worker threads.
+Offsets are always taken from the current text. The default cache is scoped to
+one scrub; MiniLM can opt into a detector-local cache with a TTL.
 """
 
 from __future__ import annotations
@@ -15,18 +15,22 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar
 from functools import wraps
+from time import monotonic
 from typing import Any, ParamSpec, TypeVar
 
 TokenPredictions = tuple[tuple[int, ...], tuple[float, ...]]
 
 
 class WindowCache:
-    def __init__(self, max_windows: int = 128) -> None:
+    def __init__(self, max_windows: int = 128, ttl_seconds: int | None = None) -> None:
         if max_windows < 1:
             raise ValueError("max_windows must be positive")
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("window cache TTL must be positive")
+        self._ttl = ttl_seconds
         self._max_windows = max_windows
         self._salt = os.urandom(16)
-        self._entries: OrderedDict[bytes, TokenPredictions] = OrderedDict()
+        self._entries: OrderedDict[bytes, tuple[float, TokenPredictions]] = OrderedDict()
         self._lock = threading.Lock()
         self._closed = False
 
@@ -42,10 +46,15 @@ class WindowCache:
 
     def get(self, key: bytes) -> TokenPredictions | None:
         with self._lock:
-            result = self._entries.get(key)
-            if result is not None:
-                self._entries.move_to_end(key)
-            return result
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, predictions = entry
+            if self._ttl is not None and monotonic() >= expires_at:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return predictions
 
     def put(self, key: bytes, predictions: TokenPredictions) -> None:
         with self._lock:
@@ -53,7 +62,13 @@ class WindowCache:
             # must not repopulate a cache after the request's finally block.
             if self._closed:
                 return
-            self._entries[key] = predictions
+            expires_at = 0.0
+            if self._ttl is not None:
+                now = monotonic()
+                for expired in [k for k, (expiry, _) in self._entries.items() if expiry <= now]:
+                    del self._entries[expired]
+                expires_at = now + self._ttl
+            self._entries[key] = (expires_at, predictions)
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_windows:
                 self._entries.popitem(last=False)

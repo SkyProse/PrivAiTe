@@ -26,6 +26,23 @@ def key(prefix: str, body: str) -> str:
 OPAQUE = "demo0000Token1234notReal"
 
 
+@pytest.mark.parametrize("name", ["API_TOKEN", "apiToken", "api-token", "API_SECRET"])
+def test_explicit_api_credentials_are_detected_inline(name):
+    text = "note: " + name + "=" + OPAQUE + " after"
+    assert OPAQUE in secrets(text)
+
+
+@pytest.mark.parametrize("name", ["api_token", "api_secret"])
+def test_explicit_api_credential_references_remain_code(name):
+    assert not secrets("function(" + name + "=None)")
+    assert not secrets("function(" + name + "=" + name + ")")
+
+
+@pytest.mark.parametrize("option", ["--api-token", "--api-secret"])
+def test_explicit_api_credential_cli_options(option):
+    assert OPAQUE in secrets("client " + option + " " + OPAQUE)
+
+
 @pytest.mark.parametrize(
     "name",
     [
@@ -131,6 +148,10 @@ def test_a_uri_password_with_no_user_name_is_reported(uri):
         key("tv" + "ly-", "A1b2C3d4" * 4),
         key("gs" + "k_", "A1b2C3d4" * 6 + "A1b2"),
         key("nv" + "api-", "A1b2C3d4" * 8),
+        key("npm" + "_", "A1b2C3d4" * 4 + "A1b2"),
+        key("pypi-" + "AgEIcHlwaS5vcmc", "A1b2C3d4" * 10),
+        key("sk-ant-" + "api03-", "AbCdEfGh" * 11 + "AbCdEAA"),
+        key("sk-ant-" + "admin01-", "AbCdEfGh" * 11 + "AbCdEAA"),
     ],
 )
 def test_well_known_key_formats_are_reported_whatever_the_field(value):
@@ -154,6 +175,9 @@ def test_well_known_key_formats_are_reported_whatever_the_field(value):
         "tvly-is-the-prefix",
         "SG.is.a.prefix",
         "t1.small instance",
+        "npm_install_dependencies_for_the_application",
+        "pypi-AgEIcHlwaS5vcmc-example",
+        "sk-ant-api03-example",
     ],
 )
 def test_prefixes_alone_and_lookalike_words_are_not_keys(text):
@@ -189,9 +213,9 @@ def test_an_env_credential_behind_a_gutter_or_a_marker(shape, name):
     "line",
     [
         # A number that is not a gutter, a marker that is not at the start.
-        "see step 3 API_TOKEN=" + OPAQUE,
+        "see step 3 TOKEN=" + OPAQUE,
         "retry with X-API_TOKEN=" + OPAQUE,
-        "2026 API_TOKEN=" + OPAQUE,
+        "2026 TOKEN=" + OPAQUE,
     ],
 )
 def test_an_env_name_in_the_middle_of_a_line_is_still_not_trusted(line):

@@ -5,13 +5,17 @@ import hashlib
 import json
 import logging
 from contextlib import nullcontext
+from contextvars import ContextVar
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from privaite.config.schema import PIIConfig
+from privaite.pii.adaptive import AdaptiveLearner, AdaptiveQueueProducer
 from privaite.pii.allow_list import ALWAYS_PROTECTED, apply_allow_list, compile_rules
 from privaite.pii.anonymizer import Anonymizer
 from privaite.pii.cache import (
     CachedDetection,
+    CachedSpan,
     DetectionCache,
     entities_from_spans,
     spans_from_entities,
@@ -20,9 +24,13 @@ from privaite.pii.deanonymizer import DeAnonymizer
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity, merge_entities
 from privaite.pii.mapping import PIIMapping
+from privaite.pii.signatures import SignatureStore
 from privaite.pii.window_cache import inference_request
 
 logger = logging.getLogger("privaite.pii.engine")
+
+learning_suppressed: ContextVar[bool] = ContextVar("learning_suppressed", default=False)
+pre_scan_end: ContextVar[float | None] = ContextVar("pre_scan_end", default=None)
 
 # A credential the structured rules identified is a credential wherever the
 # request repeats it afterwards. An agent given a restored password repeats it
@@ -110,12 +118,29 @@ class DetectionReport(NamedTuple):
     entities: list[PIIEntity]
     allowed: list[PIIEntity]
     not_allowed: list[PIIEntity]
+    learnable: tuple[CachedSpan, ...] = ()
+    complete: bool = True
+
+
+class _FlightResult(NamedTuple):
+    spans: CachedDetection
+    raw: tuple[CachedSpan, ...] | None
 
 
 class PIIEngine:
     def __init__(self, config: PIIConfig) -> None:
         self.config = config
         self.detectors: list[PIIDetector] = []
+        self._signatures: SignatureStore | None = None
+        self._learner: AdaptiveLearner | None = None
+        self._learning_producer: AdaptiveQueueProducer | None = None
+        self._adaptive_external_learner: bool | None = None
+        self._adaptive_pre_scan: bool | None = None
+        self._adaptive_foreground_profile: str | None = None
+        self._pre_scan_sessions = DetectionCache(4096, 3600)
+        self._pre_scan_lock = asyncio.Lock()
+        self._pre_scan_task: asyncio.Task[list[PIIEntity]] | None = None
+        self._pre_scan_learned = self._pre_scan_unsearchable = 0
         self.anonymizer = Anonymizer(config.anonymization)
         self.deanonymizer = DeAnonymizer(config.deanonymization)
         # Types that cause a hard reject (empty = default: mask everything).
@@ -143,7 +168,7 @@ class PIIEngine:
             else None
         )
         self._flights: dict[
-            tuple[asyncio.AbstractEventLoop, bytes], asyncio.Future[CachedDetection | bool | None]
+            tuple[asyncio.AbstractEventLoop, bytes], asyncio.Future[_FlightResult | bool | None]
         ] = {}
         # The rules that qualify a value for propagation (_with_known_values).
         # They follow the Presidio detector: switched off with it, or by name.
@@ -152,7 +177,9 @@ class PIIEngine:
         if presidio.enabled and "StructuredSecretRecognizer" not in presidio.disabled_recognizers:
             from privaite.pii.recognizer_secret import StructuredSecretRecognizer
 
-            self._secret_rules = StructuredSecretRecognizer()
+            self._secret_rules = StructuredSecretRecognizer(
+                span_cache=self._cache if config.adaptive.enabled else None
+            )
         self._ready = False
 
     @property
@@ -240,6 +267,13 @@ class PIIEngine:
 
     async def initialize(self) -> None:
         self._ready = False
+        self.config.validate_adaptive()
+        self._adaptive_foreground_profile = (
+            self.config.adaptive.foreground_profile if self.config.adaptive.enabled else None
+        )
+        self._adaptive_external_learner = (
+            self.config.adaptive.external_learner if self.config.adaptive.enabled else None
+        )
         # Config-only validation first: it must fail before any model download
         # or load is paid for.
         self._validate_block_entities()
@@ -257,9 +291,15 @@ class PIIEngine:
         if self.config.detectors.presidio.enabled:
             from privaite.pii.detector_presidio import PresidioDetector
 
-            detector: PIIDetector = PresidioDetector(
+            detector_factory: Any = PresidioDetector
+            if self._adaptive_foreground_profile == "fast":
+                from privaite.pii.detector_fast_rules import FastRulesDetector
+
+                detector_factory = FastRulesDetector
+            detector: PIIDetector = detector_factory(
                 self.config.detectors.presidio,
                 custom_patterns=self.config.custom_patterns,
+                secret_span_cache=self._cache if self.config.adaptive.enabled else None,
             )
             await detector.initialize()
             self.detectors.append(detector)
@@ -292,10 +332,72 @@ class PIIEngine:
         if self.config.detectors.minilm.enabled:
             from privaite.pii.detector_minilm import MiniLMDetector
 
-            detector = MiniLMDetector(self.config.detectors.minilm)
-            await detector.initialize()
-            self.detectors.append(detector)
-            logger.info("PrivAiTe MiniLM detector initialized")
+            adaptive = self.config.adaptive
+            if adaptive.enabled:
+                self._adaptive_pre_scan = adaptive.pre_scan
+                assert adaptive.database and adaptive.key_file
+                if Path(adaptive.database).resolve() == Path(adaptive.key_file).resolve():
+                    raise ValueError("Adaptive database and key must be separate files")
+                key = Path(adaptive.key_file).read_bytes()
+                self._signatures = SignatureStore(
+                    adaptive.database,
+                    key,
+                    cache_bytes=adaptive.cache_bytes,
+                    read_only=adaptive.database_read_only,
+                )
+                try:
+                    if adaptive.external_learner:
+                        from privaite.pii.learning_queue import DiskLearningQueue
+
+                        path = DiskLearningQueue.checked_path(adaptive.database, adaptive.key_file)
+                        self._learning_producer = AdaptiveQueueProducer(
+                            DiskLearningQueue(
+                                path, key, adaptive.queue_disk_bytes, producer_only=True
+                            ),
+                            learning_enabled=lambda: self.config.adaptive.learning,
+                            settings=lambda: self._detector_fingerprint(include_revision=False),
+                        )
+                    elif self._adaptive_pre_scan or adaptive.learning:
+                        detector = MiniLMDetector(self.config.detectors.minilm)
+                        await detector.initialize()
+                        disk_queue = None
+                        if not self._adaptive_pre_scan:
+                            from privaite.pii.learning_queue import DiskLearningQueue
+
+                            path = DiskLearningQueue.checked_path(
+                                adaptive.database, adaptive.key_file
+                            )
+                            disk_queue = DiskLearningQueue(path, key, adaptive.queue_disk_bytes)
+                        if self._adaptive_pre_scan:
+                            self.detectors.append(detector)
+                        self._learner = AdaptiveLearner(
+                            self._signatures,
+                            detector,
+                            self._allow_rules,
+                            self._allow_protected,
+                            disk_queue=disk_queue,
+                            lock=self._pre_scan_lock if self._adaptive_pre_scan else None,
+                            learning_enabled=lambda: self.config.adaptive.learning,
+                            detect_model=(
+                                self._detect_pre_scan_model if self._adaptive_pre_scan else None
+                            ),
+                            settings=lambda: self._detector_fingerprint(include_revision=False),
+                        )
+                except BaseException:
+                    self._signatures.close()
+                    self._signatures = None
+                    raise
+                if self._adaptive_pre_scan:
+                    logger.info("Adaptive enabled: complete detection required before forwarding")
+                else:
+                    logger.warning(
+                        "Adaptive pre_scan disabled: previously unknown PII may reach the provider"
+                    )
+            else:
+                detector = MiniLMDetector(self.config.detectors.minilm)
+                await detector.initialize()
+                self.detectors.append(detector)
+                logger.info("PrivAiTe MiniLM detector initialized")
 
         if self.config.detectors.gliner.enabled:
             from privaite.pii.detector_gliner import GlinerDetector
@@ -334,20 +436,69 @@ class PIIEngine:
         if not self.detectors:
             return
         try:
-            await self.process_request([{"role": "user", "content": "warm up jean@example.com"}])
+            if self._signatures is not None:
+                await self.inspect_text("warm up jean@example.com")
+            else:
+                await self.process_request(
+                    [{"role": "user", "content": "warm up jean@example.com"}]
+                )
         except Exception:  # pragma: no cover - warmup is best-effort, never fatal
             # Never include an exception or traceback here: a detector may have
             # copied its input into the exception message.
             logger.warning("PII engine warmup pass failed (non-fatal)")
 
+    def adaptive_stats(self) -> dict[str, Any] | None:
+        if self._signatures is None:
+            return None
+        return {
+            "learning": self.config.adaptive.learning,
+            "pre_scan": self._adaptive_pre_scan,
+            "foreground_profile": self._adaptive_foreground_profile,
+            "external_learner": self._adaptive_external_learner,
+            "cache_bytes": self._signatures.cache_size,
+            "database_read_only": self.config.adaptive.database_read_only,
+            **(self._learner.stats() if self._learner is not None else {}),
+            **(self._learning_producer.stats() if self._learning_producer is not None else {}),
+            "learned": self._pre_scan_learned + (self._learner.learned if self._learner else 0),
+            "unsearchable": self._pre_scan_unsearchable
+            + (self._learner.unsearchable if self._learner else 0),
+        }
+
+    def pre_scan_budget(self, session_id: str | None) -> int:
+        if not session_id:
+            return 10
+        key = self._pre_scan_sessions.key(session_id, "", b"session")
+        seen = self._pre_scan_sessions.peek(key)
+        self._pre_scan_sessions.put(key, ((), (), (), ()))
+        return 5 if seen else 10
+
     async def shutdown(self) -> None:
+        self._ready = False
+        # Close prediction caches before any potentially failing shutdown step,
+        # including a learner-owned model not present in the detector list.
+        models = self.detectors + ([self._learner.model] if self._learner is not None else [])
+        for model in models:
+            close_window_cache = getattr(model, "close_window_cache", None)
+            if close_window_cache is not None:
+                close_window_cache()
+        if self._pre_scan_task is not None:
+            await asyncio.gather(self._pre_scan_task, return_exceptions=True)
+        self._pre_scan_sessions.clear()
         # Drop the cached detection metadata FIRST: even if a detector refuses
         # to shut down cleanly, nothing PII-derived may outlive the engine.
         if self._cache is not None:
             self._cache.clear()
+        if self._learner is not None:
+            await self._learner.close(shutdown_model=not self._adaptive_pre_scan)
+            self._learner = None
+        if self._learning_producer is not None:
+            await self._learning_producer.close()
+            self._learning_producer = None
+        if self._signatures is not None:
+            self._signatures.close()
+            self._signatures = None
         for detector in self.detectors:
             await detector.shutdown()
-        self._ready = False
 
     @inference_request
     async def process_request(
@@ -457,7 +608,17 @@ class PIIEngine:
         if not text or not isinstance(text, str):
             return text
         try:
-            entities = await self._detect_all(text, language)
+            report = await self._detect_all_detailed(text, language)
+            if not report.complete:
+                raise PIIProcessingError()
+            entities = report.entities
+            if report.learnable and self.config.adaptive.learning and not learning_suppressed.get():
+                assert self._signatures is not None
+                inserted, unsupported = self._signatures.learn_gaps(
+                    text, entities_from_spans(report.learnable, text)
+                )
+                self._pre_scan_learned += inserted
+                self._pre_scan_unsearchable += unsupported
             entities = self._with_known_values(text, entities, mapping)
             # Hard policy gate: if any detected type is blocked, reject the whole
             # request before anonymizing (nothing is forwarded). This single choke
@@ -466,7 +627,12 @@ class PIIEngine:
                 hit = {e.entity_type for e in entities if e.entity_type in self._blocked}
                 if hit:
                     raise PIIBlockedError(hit)
-            return self.anonymizer.anonymize(text, entities, mapping)
+            masked = self.anonymizer.anonymize(text, entities, mapping)
+            if not self._adaptive_pre_scan and not learning_suppressed.get():
+                submitter = self._learning_producer or self._learner
+                if submitter is not None:
+                    await submitter.submit_async(text, language, entities)
+            return masked
         except (PIIBlockedError, PIIProcessingError):
             raise
         except Exception:
@@ -804,7 +970,7 @@ class PIIEngine:
             return [self._walk_deanonymize(v, mapping) for v in value]
         return value
 
-    def _detector_fingerprint(self) -> bytes:
+    def _detector_fingerprint(self, *, include_revision: bool = True) -> bytes:
         """Fingerprint of everything that shapes a detection result, so a
         configuration change can never serve stale cached spans. Recomputed on
         every lookup (a few microseconds) rather than frozen at init: detectors
@@ -820,6 +986,13 @@ class PIIEngine:
                 cfg.overlap_resolution,
                 self.anonymizer.config.model_dump_json(),
                 json.dumps(sorted(self._blocked)),
+                str(self._adaptive_pre_scan),
+                str(self._adaptive_foreground_profile),
+                str(self._adaptive_external_learner),
+                str(cfg.adaptive.learning),
+                str(self._signatures.revision)
+                if include_revision and self._signatures is not None
+                else "",
             )
         )
         return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).digest()
@@ -827,10 +1000,35 @@ class PIIEngine:
     async def _detect_all(self, text: str, language: str = "en") -> list[PIIEntity]:
         return (await self._detect_all_detailed(text, language)).entities
 
+    def _require_adaptive_mode(self) -> None:
+        # Switching the detection mode requires a restart: the model's ownership
+        # and the foreground detector list were established at initialization.
+        if (
+            (
+                self._adaptive_pre_scan is not None
+                and self._adaptive_pre_scan != self.config.adaptive.pre_scan
+            )
+            or (
+                self._adaptive_foreground_profile is not None
+                and self._adaptive_foreground_profile != self.config.adaptive.foreground_profile
+            )
+            or (
+                self._adaptive_external_learner is not None
+                and self._adaptive_external_learner != self.config.adaptive.external_learner
+            )
+        ):
+            raise PIIProcessingError()
+
     async def _detect_all_detailed(self, text: str, language: str = "en") -> DetectionReport:
+        self._require_adaptive_mode()
+        report = await self._detect_all_detailed_impl(text, language)
+        self._require_adaptive_mode()
+        return report
+
+    async def _detect_all_detailed_impl(self, text: str, language: str) -> DetectionReport:
         cache = self._cache
         if cache is None or not self.detectors:
-            return await self._detect_limited(text, language)
+            return await self._detect_text(text, language)
 
         loop = asyncio.get_running_loop()
         while True:
@@ -839,36 +1037,84 @@ class PIIEngine:
             flight_key = (loop, key)
             cached = cache.get(key)
             if cached is not None:
-                return DetectionReport(*(entities_from_spans(spans, text) for spans in cached))
+                if self._signatures is not None and fingerprint != self._detector_fingerprint():
+                    continue
+                return DetectionReport(
+                    entities_from_spans(cached[0], text),
+                    entities_from_spans(cached[1], text),
+                    entities_from_spans(cached[2], text),
+                    cached[3],
+                )
+            settings = (
+                self._detector_fingerprint(include_revision=False)
+                if self._signatures is not None
+                else None
+            )
             flight = self._flights.get(flight_key)
             if flight is not None:
+                end = pre_scan_end.get()
+                if end is not None and not learning_suppressed.get():
+                    done, _ = await asyncio.wait({flight}, timeout=max(0, end - loop.time()))
+                    if not done and not flight.done():
+                        return await self._detect_text(text, language)
                 result = await asyncio.shield(flight)
                 if result is None:  # owner cancelled; another caller may take over
                     continue
                 if isinstance(result, bool):
                     raise PIIProcessingError()
-                return DetectionReport(*(entities_from_spans(spans, text) for spans in result))
+                if fingerprint != self._detector_fingerprint():
+                    if result.raw is not None and settings == self._detector_fingerprint(
+                        include_revision=False
+                    ):
+                        report = self._stable_finalize_detection(
+                            text, entities_from_spans(result.raw, text)
+                        )
+                        if settings != self._detector_fingerprint(include_revision=False):
+                            continue
+                        return report
+                    continue
+                return DetectionReport(
+                    entities_from_spans(result.spans[0], text),
+                    entities_from_spans(result.spans[1], text),
+                    entities_from_spans(result.spans[2], text),
+                    result.spans[3],
+                )
 
             # No await between lookup and publication, and each loop has its own
             # flight. Only span metadata is shared, never the mutable report.
             flight = loop.create_future()
             self._flights[flight_key] = flight
             try:
-                async with self._detections or nullcontext():
-                    if fingerprint != self._detector_fingerprint():
-                        flight.set_result(None)
-                        continue
-                    report = await self._detect_text(text, language)
-                if fingerprint != self._detector_fingerprint():
+                entities, complete, signatures = await self._scan_text(text, language)
+                raw = spans_from_entities(entities) if settings is not None and complete else None
+                report = self._stable_finalize_detection(text, entities, complete, signatures)
+                if not report.complete:
+                    flight.set_result(None)
+                    return report
+                current = self._detector_fingerprint()
+                # If a writer commits after finalization, refresh the signature
+                # verdict from completed raw spans before returning or caching.
+                while (
+                    current != fingerprint
+                    and settings is not None
+                    and raw is not None
+                    and settings == self._detector_fingerprint(include_revision=False)
+                ):
+                    fingerprint = current
+                    report = self._stable_finalize_detection(text, entities_from_spans(raw, text))
+                    current = self._detector_fingerprint()
+                if current != fingerprint:
                     flight.set_result(None)
                     continue
                 spans: CachedDetection = (
                     spans_from_entities(report.entities),
                     spans_from_entities(report.allowed),
                     spans_from_entities(report.not_allowed),
+                    report.learnable,
                 )
-                cache.put(key, spans)
-                flight.set_result(spans)
+                cache.put(cache.key(text, language, fingerprint), spans)
+                # Waiters must merge completed raw spans against fresh signatures.
+                flight.set_result(_FlightResult(spans, raw))
                 return report
             except asyncio.CancelledError:
                 flight.set_result(None)
@@ -880,20 +1126,181 @@ class PIIEngine:
             finally:
                 del self._flights[flight_key]
 
-    async def _detect_limited(self, text: str, language: str) -> DetectionReport:
-        if self._detections is None:
-            return await self._detect_text(text, language)
-        async with self._detections:
-            return await self._detect_text(text, language)
+    def _raw_cache_key(self, text: str, language: str, component: bytes) -> bytes | None:
+        if self._cache is None or self._signatures is None:
+            return None
+        return self._cache.key(
+            text, language, component + self._detector_fingerprint(include_revision=False)
+        )
+
+    def _cached_raw(self, key: bytes | None, text: str) -> list[PIIEntity] | None:
+        if key is not None and self._cache is not None:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return entities_from_spans(cached[0], text)
+        return None
+
+    async def _detect_pre_scan_model(self, text: str, language: str) -> list[PIIEntity]:
+        # Called under the shared model lock, including by the background learner.
+        learner = self._learner
+        assert learner is not None
+        key = self._raw_cache_key(text, language, b"model")
+        cached = self._cached_raw(key, text)
+        if cached is not None:
+            return cached
+        entities = await learner.model.detect(text, language)
+        if (
+            key is not None
+            and self._cache is not None
+            and self._ready
+            and key == self._raw_cache_key(text, language, b"model")
+        ):
+            self._cache.put(key, (spans_from_entities(entities), (), (), ()))
+        return entities
+
+    async def _pre_scan_model(self, text: str, language: str) -> list[PIIEntity] | None:
+        learner = self._learner
+        assert learner is not None
+        cached = self._cached_raw(self._raw_cache_key(text, language, b"model"), text)
+        if cached is not None:
+            return cached
+        end = pre_scan_end.get()
+        if learning_suppressed.get():
+            end = None  # Inspection is a full, read-only scan.
+        try:
+            if end is None:
+                await self._pre_scan_lock.acquire()
+            else:
+                if asyncio.get_running_loop().time() >= end:
+                    raise TimeoutError
+                async with asyncio.timeout_at(end):
+                    await self._pre_scan_lock.acquire()
+        except TimeoutError:
+            if not learning_suppressed.get():
+                learner.submit(text, language, [], refill_detection=self._cache is not None)
+            return None
+
+        settings = self._detector_fingerprint(include_revision=False)
+        task = asyncio.create_task(self._detect_pre_scan_model(text, language))
+        self._pre_scan_task = task
+        deferred = False
+        learning = self.config.adaptive.learning and not learning_suppressed.get()
+
+        def finished(done: asyncio.Task[list[PIIEntity]]) -> None:
+            self._pre_scan_task = None
+            self._pre_scan_lock.release()
+            error = None if done.cancelled() else done.exception()
+            if not deferred:
+                return
+            if done.cancelled() or error is not None:
+                learner.errors += 1
+                logger.warning("Adaptive background detection failed")
+            elif (
+                learning
+                and self.config.adaptive.learning
+                and settings == self._detector_fingerprint(include_revision=False)
+            ):
+                try:
+                    assert self._signatures is not None
+                    inserted, unsupported = self._signatures.learn_gaps(
+                        text,
+                        [
+                            e
+                            for e in done.result()
+                            if not any(
+                                rule.allows(e.entity_type, e.text, self._allow_protected)
+                                for rule in self._allow_rules
+                            )
+                        ],
+                    )
+                    self._pre_scan_learned += inserted
+                    self._pre_scan_unsearchable += unsupported
+                except Exception:
+                    learner.errors += 1
+                    logger.warning("Adaptive background learning failed")
+
+        task.add_done_callback(finished)
+        try:
+            if end is None:
+                return await asyncio.shield(task)
+            done, _ = await asyncio.wait(
+                {task}, timeout=max(0, end - asyncio.get_running_loop().time())
+            )
+            if task in done or task.done():
+                return task.result()
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise PIIProcessingError() from None
+            raise
+        deferred = True
+        return None
 
     async def _detect_text(self, text: str, language: str) -> DetectionReport:
         """Run detectors and apply the allow list before any result is shared."""
         if not self.detectors:
             return DetectionReport([], [], [])
+        entities, complete, signatures = await self._scan_text(text, language)
+        return self._stable_finalize_detection(text, entities, complete, signatures)
 
-        tasks = [detector.detect(text, language) for detector in self.detectors]
+    def _stable_finalize_detection(
+        self,
+        text: str,
+        entities: list[PIIEntity],
+        complete: bool = True,
+        signatures: tuple[int, list[PIIEntity]] | None = None,
+    ) -> DetectionReport:
+        if self._signatures is None or not complete:
+            return self._finalize_detection(text, entities, complete, signatures)
+        # Finalization merges signatures into its input. Keep the original
+        # detector spans intact so a concurrent signature commit can refresh
+        # the verdict without re-running any detector.
+        while True:
+            revision = self._signatures.revision
+            result = self._finalize_detection(text, entities.copy(), complete, signatures)
+            if revision == self._signatures.revision:
+                return result
+            signatures = None
+
+    async def _scan_text(
+        self, text: str, language: str
+    ) -> tuple[list[PIIEntity], bool, tuple[int, list[PIIEntity]] | None]:
+        model = self._learner.model if self._adaptive_pre_scan and self._learner else None
+        key = self._raw_cache_key(text, language, b"rules")
+        all_entities = self._cached_raw(key, text)
+        if all_entities is None:
+            all_entities = await self._scan_rules(text, language, model)
+            if (
+                key is not None
+                and self._cache is not None
+                and self._ready
+                and key == self._raw_cache_key(text, language, b"rules")
+            ):
+                self._cache.put(key, (spans_from_entities(all_entities), (), (), ()))
+
         try:
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            signatures = self._scan_signatures(text)
+            complete = True
+            if self._adaptive_pre_scan:
+                model_entities = await self._pre_scan_model(text, language)
+                complete = model_entities is not None
+                if model_entities is not None:
+                    all_entities.extend(model_entities)
+        except Exception:
+            logger.error("PII detection result processing failed; request will be blocked")
+            raise PIIProcessingError() from None
+        return all_entities, complete, signatures
+
+    async def _scan_rules(
+        self, text: str, language: str, model: PIIDetector | None
+    ) -> list[PIIEntity]:
+        try:
+            async with self._detections or nullcontext():
+                tasks = [
+                    detector.detect(text, language)
+                    for detector in self.detectors
+                    if detector is not model
+                ]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
             logger.error("PII detector execution failed; request will be blocked")
             raise PIIProcessingError() from None
@@ -907,8 +1314,33 @@ class PIIEngine:
                 logger.error("PII detector failed; request will be blocked")
                 raise PIIProcessingError() from None
             all_entities.extend(result)
+        return all_entities
 
+    def _scan_signatures(self, text: str) -> tuple[int, list[PIIEntity]] | None:
+        if self._signatures is None:
+            return None
+        # An external writer may commit during lookup.
+        while True:
+            revision = self._signatures.revision
+            entities = self._signatures.detect(text)
+            if revision == self._signatures.revision:
+                return revision, entities
+
+    def _finalize_detection(
+        self,
+        text: str,
+        all_entities: list[PIIEntity],
+        complete: bool = True,
+        signatures: tuple[int, list[PIIEntity]] | None = None,
+    ) -> DetectionReport:
         try:
+            if self._signatures is not None:
+                # Refresh only signatures if learning changed the database while
+                # the optional model was running, not the completed detector results.
+                if signatures is None or signatures[0] != self._signatures.revision:
+                    signatures = self._scan_signatures(text)
+                assert signatures is not None
+                all_entities.extend(signatures[1])
             merged = merge_entities(
                 all_entities,
                 strategy=self.config.merge_strategy,
@@ -928,4 +1360,17 @@ class PIIEngine:
             logger.error("PII detection result processing failed; request will be blocked")
             raise PIIProcessingError() from None
 
-        return DetectionReport(verdict.redacted, verdict.allowed, verdict.not_allowed)
+        learnable: tuple[CachedSpan, ...] = ()
+        if self._adaptive_pre_scan and self.config.adaptive.learning:
+            learnable = spans_from_entities(
+                e
+                for e in all_entities
+                if e.source == "minilm"
+                and not any(
+                    rule.allows(e.entity_type, e.text, self._allow_protected)
+                    for rule in self._allow_rules
+                )
+            )
+        return DetectionReport(
+            verdict.redacted, verdict.allowed, verdict.not_allowed, learnable, complete
+        )

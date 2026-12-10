@@ -5,17 +5,6 @@ from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-# Accelerator selection. An unknown value used to degrade silently: onnxruntime
-# does not fail when an execution provider is missing, it emits a Python
-# UserWarning and builds a CPU session, so `device: "cuda"` on a CPU-only build
-# (or any typo) looked like it worked while every inference ran on the CPU.
-# Refuse the value at boot instead. The message names the accepted forms, never
-# the offending input, so a config error can never echo an interpolated value.
-#
-# The torch-backed detectors (mlmodel, bert_ner, gliner) accept an optional
-# device index ("cuda:1") because torch does. The ONNX runtime selects an
-# execution provider by name, so an index there would silently mean CPU and is
-# refused; "coreml" is the reverse case, an ONNX-only provider name.
 _TORCH_DEVICE_RE = re.compile(r"^(auto|cpu|(cuda|mps)(:\d+)?)$")
 _ONNX_DEVICES = ("auto", "cpu", "cuda", "coreml", "mps")
 
@@ -150,37 +139,16 @@ class PresidioDetectorConfig(StrictModel):
     languages: list[str] = Field(default_factory=lambda: ["fr", "en"])
     score_threshold: float = 0.4
     entities: list[str] | None = None
-    # Names of the recognizers PrivAiTe registers itself, to switch off. They are
-    # exempt from `entities` on purpose (an allowlist set by a preset must not
-    # silently kill them), so removing a type from that list does NOT disable
-    # them: this is the knob that does. Empty by default, so the secret and
-    # contextual recognizers keep protecting by default.
+
     disabled_recognizers: DisabledRecognizers = Field(default_factory=list)
-    # "spacy" loads one spaCy model per language and adds its named entities
-    # (PERSON, LOCATION, ...) to the pattern recognizers. "blank" keeps the
-    # pattern and PrivAiTe recognizers but tokenizes with a blank spaCy pipeline:
-    # no model to install, several times faster on long agent requests, and no
-    # spaCy NER, so names then come from an ML detector only. The ultrafast
-    # preset selects "blank" unless this is set explicitly.
+
     nlp_engine: Literal["spacy", "blank"] = "spacy"
-    # Russian given names, surnames and patronymics in every case form, from
-    # pymorphy3's dictionary (privaite/pii/recognizer_ru_names.py). Opt-in.
+
     russian_names: bool = False
-    # Upper bound on what spaCy parses at once. Its memory grows with the
-    # length of the text (its docs: about 1GB per 100,000 characters for the
-    # parser and NER), and an agent request can carry a whole document in one
-    # leaf. Longer text is parsed in consecutive pieces of at most this many
-    # characters and joined back into one Doc, and the recognizers then run
-    # once over the whole text with it: no pattern ever sees a cut, which a
-    # chunked analysis could not promise for a value of unknown length (a key
-    # block, a token) or a string the chunk starts inside of. Only what spaCy
-    # contributes (its entities, and the lemmas context words read) can differ,
-    # in practice next to a cut. None (the default) parses the text whole, as
-    # before.
+
     max_chunk_chars: int | None = Field(default=None, ge=1_000)
 
 
-# The openai/privacy-filter model's label set, shared by its ONNX and torch backends.
 _PRIVACY_FILTER_LABELS = {
     "private_person": "PERSON",
     "private_email": "EMAIL_ADDRESS",
@@ -192,17 +160,13 @@ _PRIVACY_FILTER_LABELS = {
     "secret": "SECRET",
 }
 
-# Immutable Hugging Face commits for the built-in detector models.  Keeping the
-# defaults at commits rather than the moving `main` branch makes fresh installs
-# reproducible.  Operators replacing model_name must set revision to a commit
-# from that model's repository (or explicitly choose a mutable ref).
+
 _PRIVACY_FILTER_REVISION = "7ffa9a043d54d1be65afb281eddf0ffbe629385b"
 _BERT_NER_REVISION = "d1a3e8f13f8c3566299d95fcfc9a8d2382a9affc"
 _GLINER_PII_REVISION = "1fcf13e85f4eef5394e1fcd406cf2ca9ea82351d"
 _MINILM_REVISION = "e7ea9dd38cd6d03198aeba57174a1d6d3a95618d"
 
-# The PrivAiTe MiniLM model's types under PrivAiTe's names where it has one; the
-# others keep the model's name (the placeholder anonymizer accepts any type).
+
 _MINILM_LABELS = {
     "PERSON": "PERSON",
     "CONTACT": "CONTACT",
@@ -228,11 +192,9 @@ class _PrivacyFilterDetectorConfig(StrictModel):
 
     enabled: bool = False
     model_name: str = "openai/privacy-filter"
-    # The built-in model is pinned to an immutable commit. When model_name is
-    # changed, set its matching commit SHA too; None deliberately follows main.
+
     revision: str | None = _PRIVACY_FILTER_REVISION
-    # Off by default: a PII proxy must not execute code shipped inside a model repo
-    # unless the operator explicitly opts in for a custom-code model.
+
     trust_remote_code: bool = False
     device: TorchDevice = "auto"
     score_threshold: float = 0.5
@@ -245,17 +207,12 @@ class MLModelDetectorConfig(_PrivacyFilterDetectorConfig):
 
 
 class OnnxDetectorConfig(_PrivacyFilterDetectorConfig):
-    # ONNX picks an execution provider, not a torch device: "coreml" is valid
-    # here (an explicit opt-in, never chosen by "auto") and an index is not.
     device: OnnxDevice = "auto"
-    # Same 4-bit weights as "q4f16", but computed in fp32: CPUs do not run fp16
-    # natively, and a q4 window measured 1.4x to 1.6x faster with the same
-    # detections. "q4f16" stays the better pick for a GPU session.
+
     onnx_variant: str = "q4"
     max_length: int = 128000
     cache_dir: str | None = None
-    # Reuse identical ONNX input windows during one scrub call only. Unlike the
-    # opt-in detection_cache, nothing survives the request (including on error).
+
     deduplicate_windows: bool = True
 
 
@@ -275,6 +232,8 @@ class MiniLMDetectorConfig(StrictModel):
     # "coreml" unless this is set explicitly.
     backend: Literal["onnx", "onnx_int8", "coreml"] = "onnx"
     onnx_intra_op_num_threads: int | None = Field(default=None, ge=1, strict=True)
+    onnx_window_workers: int = Field(default=1, ge=1, strict=True)
+    onnx_allow_spinning: bool = True
     # The model was trained and evaluated with argmax decoding, no threshold.
     # Raise it to trade recall for precision.
     score_threshold: float = 0.0
@@ -282,8 +241,17 @@ class MiniLMDetectorConfig(StrictModel):
     # the mapping is not masked by this detector.
     label_mapping: dict[str, str] = Field(default_factory=lambda: dict(_MINILM_LABELS))
     cache_dir: str | None = None
-    # Reuse identical input windows during one scrub call only (same as onnx).
+    # Reuse identical input windows within one scrub by default.
     deduplicate_windows: bool = True
+    # Optional detector-local LRU across requests. Zero keeps request isolation.
+    shared_window_cache_max_windows: int = Field(default=0, ge=0, strict=True)
+    shared_window_cache_ttl_seconds: int = Field(default=300, ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def _validate_shared_window_cache(self) -> MiniLMDetectorConfig:
+        if self.shared_window_cache_max_windows and not self.deduplicate_windows:
+            raise ValueError("Shared MiniLM window cache requires deduplicate_windows")
+        return self
 
 
 class BertNERDetectorConfig(StrictModel):
@@ -304,16 +272,13 @@ class BertNERDetectorConfig(StrictModel):
 
 class GlinerDetectorConfig(StrictModel):
     enabled: bool = False
-    # GLiNER trained on independent (non-AI4Privacy) synthetic data. Adding it to
-    # the onnx suite (the `max` preset) raises out-of-distribution recall; see the
-    # OOD cross-check in privaite-bench. Needs torch + the gliner package
-    # (pip install 'privaite[gliner]'); it is not part of the onnxruntime floor.
+
     model_name: str = "urchade/gliner_multi_pii-v1"
-    # The built-in model is pinned to an immutable commit; None follows main.
+
     revision: str | None = _GLINER_PII_REVISION
     device: TorchDevice = "auto"
     score_threshold: float = 0.5
-    # GLiNER is label-conditioned: it only returns the labels asked for here.
+
     labels: list[str] = Field(
         default_factory=lambda: [
             "person",
@@ -332,7 +297,7 @@ class GlinerDetectorConfig(StrictModel):
             "passport number",
         ]
     )
-    # Map each requested GLiNER label to a canonical PrivAiTe entity type.
+
     label_mapping: dict[str, str] = Field(
         default_factory=lambda: {
             "person": "PERSON",
@@ -356,12 +321,9 @@ class GlinerDetectorConfig(StrictModel):
 class DictionaryDetectorConfig(StrictModel):
     enabled: bool = False
     path: str | None = None
-    # A match must start with a capital letter: "Вера" the name, not "вера" the
-    # noun, "Mark" and not "mark".
+
     require_capital: bool = True
-    # A PERSON is reported only as a run of at least this many adjacent
-    # dictionary words ("Petar Jovic"): a lone given name or surname is too
-    # often an ordinary word. A multi-word entry counts all its words.
+
     person_min_words: int = Field(default=2, ge=1)
 
 
@@ -388,43 +350,19 @@ class AnonymizationConfig(StrictModel):
 
 class DeanonymizationConfig(StrictModel):
     enabled: bool = True
-    # Fuzzy matching catches placeholders the model re-typed imperfectly, at the
-    # cost of a small wrong-substitution risk on lookalike spans, so it is opt-in.
+
     fuzzy_matching: bool = False
     fuzzy_threshold: float = 0.85
 
 
 class DetectionCacheConfig(StrictModel):
-    # Engine-level cache of merged detection results, keyed on the exact leaf
-    # text. Agent CLIs (Claude Code, Codex) resend the whole conversation every
-    # turn, so without it the proxy re-scans mostly identical bytes: O(n^2)
-    # detector work per session. The cache stores span METADATA only (salted
-    # text hashes, offsets, entity types, scores, sources): never the text,
-    # never the matched values, never the anonymized output. The block_entities
-    # gate still runs on every request, cached or not.
-    #
-    # Off by default (invariant #7: defaults are the safety posture). Enabling
-    # it means PII-derived metadata survives in process memory up to
-    # ttl_seconds after a request ends, instead of nothing outliving the
-    # request. An expired entry can never be served again; it is removed from
-    # memory on the first cache write after its expiry, and the engine clears
-    # the whole cache at shutdown, so only a process that goes completely idle
-    # holds its last (expired, unusable) entries longer, until that next write
-    # or shutdown. See the README threat model before enabling in multi-user
-    # deployments (dedup timing side channel across auth keys).
     enabled: bool = False
     max_entries: int = Field(default=4096, ge=1)
-    # 30 minutes: long enough to span an agent session's think time between
-    # turns, short enough that the metadata does not linger for hours.
+
     ttl_seconds: int = Field(default=1800, ge=1)
 
 
 class InspectConfig(StrictModel):
-    # Dry-run inspection endpoint (POST /v1/pii/inspect): returns the detections
-    # for a caller-supplied text WITHOUT forwarding anything to any provider and
-    # without logging any value. The caller already knows the text it sent, so
-    # echoing its own detections back leaks nothing; it exists so operators can
-    # verify what gets redacted before trusting the proxy. Off by default.
     enabled: bool = False
 
 
@@ -458,8 +396,6 @@ class PassthroughConfig(StrictModel):
     tool_calls: bool = False
 
 
-# Presidio entity allowlist for the onnx/max presets: the checksummed/structured
-# types Presidio is strong at, leaving names/addresses/secrets to the ML model.
 _ONNX_PRESIDIO_ENTITIES = [
     "PERSON",
     "EMAIL_ADDRESS",
@@ -473,30 +409,32 @@ _ONNX_PRESIDIO_ENTITIES = [
 ]
 
 
+class AdaptiveConfig(StrictModel):
+    enabled: bool = False
+    database: str | None = None
+    key_file: str | None = None
+    learning: bool = True
+    database_read_only: bool = False
+    pre_scan: bool = False
+    foreground_profile: Literal["standard", "fast"] = "standard"
+    external_learner: bool = False
+    cache_bytes: int = Field(default=100 * 1024 * 1024, ge=0, le=100 * 1024 * 1024)
+    queue_disk_bytes: int = Field(default=1024**3, ge=1, le=10 * 1024**3)
+
+
 class PIIConfig(StrictModel):
     enabled: bool = True
-    # Default to the full ONNX suite (72.7% of direct identifiers on the README
-    # benchmark, 196 ms per document): it detects everything the light preset
-    # does plus secrets and passwords. preset: "light" is the fast Presidio-only
-    # path (44.8%, 60 ms); preset: null drives detectors by hand. Do NOT also pin
-    # detectors.presidio.entities to a short allowlist on the light path: that
-    # restricts it to those types only.
+
     preset: str | None = "onnx"
     detectors: DetectorsConfig = Field(default_factory=DetectorsConfig)
     custom_patterns: list[CustomPatternConfig] = Field(default_factory=list)
-    # Strings that only look like PII (OpenSSH algorithm names read as e-mail
-    # addresses). Empty by default: nothing is let through unless listed.
+
     allow_list: list[AllowListEntry] = Field(default_factory=list)
     merge_strategy: str = "union"
     overlap_resolution: str = "highest_score"
-    # Fail closed by default: if anonymization raises, block the request rather
-    # than forward raw PII. Only the explicit opt-out "allow" forwards on error.
+    #
     on_error: Literal["block", "allow"] = "block"
-    # Hard policy gate: entity TYPES listed here cause the WHOLE request to be
-    # rejected (HTTP 400) instead of pseudonymized — nothing is forwarded to the
-    # provider. Empty by default, so the default behavior is unchanged (all
-    # detected PII is masked with a placeholder). Opt-in per type, e.g.
-    # ["US_SSN", "CREDIT_CARD"]; everything not listed is still masked as usual.
+
     block_entities: list[str] = Field(default_factory=list)
     strict: bool = False
     anonymization: AnonymizationConfig = Field(default_factory=AnonymizationConfig)
@@ -504,18 +442,10 @@ class PIIConfig(StrictModel):
     passthrough: PassthroughConfig = Field(default_factory=PassthroughConfig)
     inspect: InspectConfig = Field(default_factory=InspectConfig)
     detection_cache: DetectionCacheConfig = Field(default_factory=DetectionCacheConfig)
-    # How many texts may be run through the detectors at once, across
-    # concurrent requests. Each detection holds its detectors' working memory
-    # (an ONNX run over a long text, a spaCy parse), so peak memory is the
-    # models plus about this many detections. An agent CLI sends several
-    # requests together that carry the same new message (count_tokens
-    # alongside messages). With detection_cache enabled, overlapping misses
-    # for identical text share a detection, and a cache hit never waits.
-    # None (the default) does not limit distinct detections.
+    adaptive: AdaptiveConfig = Field(default_factory=AdaptiveConfig)
+
     max_concurrent_detections: int | None = Field(default=None, ge=1)
-    # A name a detector found once is masked wherever the rest of the request
-    # repeats it, the whole name and each of its words. Off by default: a model
-    # that labels an ordinary word a name then masks it across the request.
+
     propagate_names: bool = False
 
     def model_post_init(self, __context: object) -> None:
@@ -544,9 +474,6 @@ class PIIConfig(StrictModel):
             self.detectors.mlmodel.enabled = False
             self.detectors.onnx.enabled = True
         elif self.preset == "max":
-            # onnx suite + GLiNER (an independent, non-AI4Privacy model). Higher
-            # out-of-distribution recall at the cost of more false positives and a
-            # torch dependency; opt-in, never the default.
             self.detectors.presidio.enabled = True
             if not self.detectors.presidio.entities:
                 self.detectors.presidio.entities = list(_ONNX_PRESIDIO_ENTITIES)
@@ -555,11 +482,6 @@ class PIIConfig(StrictModel):
             self.detectors.onnx.enabled = True
             self.detectors.gliner.enabled = True
         elif self.preset in ("minilm", "ultrafast"):
-            # Opt-in: the onnx suite with PrivAiTe's own MiniLM model in place of
-            # openai/privacy-filter. ultrafast also runs the model on the Apple
-            # Neural Engine and Presidio without spaCy models, for agent CLIs
-            # that resend long conversations every turn. An explicit backend or
-            # nlp_engine in the config wins over the preset.
             self.detectors.presidio.enabled = True
             if not self.detectors.presidio.entities:
                 self.detectors.presidio.entities = list(_ONNX_PRESIDIO_ENTITIES)
@@ -578,6 +500,62 @@ class PIIConfig(StrictModel):
                 "Valid presets: light, standard, full, onnx, max, minilm, ultrafast"
             )
 
+    @model_validator(mode="after")
+    def _validate_adaptive_config(self) -> PIIConfig:
+        return self.validate_adaptive()
+
+    def validate_adaptive(self) -> PIIConfig:
+        a = self.adaptive
+        if a.external_learner and (
+            not a.enabled
+            or a.pre_scan
+            or not a.database_read_only
+            or not a.learning
+            or self.allow_list
+        ):
+            raise ValueError(
+                "Adaptive external learner requires no pre-scan, read-only signatures, "
+                "learning enabled and no per-proxy allow list"
+            )
+        if a.foreground_profile == "fast" and (
+            not a.enabled
+            or a.pre_scan
+            or self.strict
+            or not self.detectors.presidio.enabled
+            or {"StructuredSecretRecognizer", "ContextualNameRecognizer"}.intersection(
+                self.detectors.presidio.disabled_recognizers
+            )
+        ):
+            raise ValueError(
+                "Adaptive fast foreground requires no pre-scan, non-strict mode, "
+                "and enabled structured secret and contextual name rules"
+            )
+        if not a.enabled:
+            if a.pre_scan:
+                raise ValueError("Adaptive pre_scan requires Adaptive enabled")
+            return self
+        if "pre_scan" not in a.model_fields_set:
+            raise ValueError("Adaptive requires explicit pre_scan: true or false")
+        d = self.detectors
+        if (
+            not self.enabled
+            or self.block_entities
+            or self.on_error != "block"
+            or self.merge_strategy != "union"
+            or not d.minilm.enabled
+            or not (d.presidio.enabled or d.dictionary.enabled)
+            or any((d.onnx.enabled, d.bert_ner.enabled, d.mlmodel.enabled, d.gliner.enabled))
+        ):
+            raise ValueError(
+                "Adaptive requires PII, union, block on error, no blocked types, "
+                "MiniLM and rules or dictionary only"
+            )
+        if a.database_read_only and a.learning and not a.external_learner:
+            raise ValueError("Read-only Adaptive database requires learning: false")
+        if not a.database or not a.key_file:
+            raise ValueError("Adaptive requires database and key_file")
+        return self
+
 
 class LoggingConfig(StrictModel):
     format: str = "json"
@@ -585,16 +563,8 @@ class LoggingConfig(StrictModel):
 
 
 class GatewayUpstreamConfig(StrictModel):
-    # The provider API root INCLUDING its version prefix; the gateway appends the
-    # protocol's own suffix ("/messages", "/responses"). Codex subscription
-    # traffic is served from https://chatgpt.com/backend-api/codex.
     base_url: str
-    # Which client request headers to relay upstream. None (the default) is
-    # transparent: every header is forwarded except the ones httpx derives from
-    # the connection (host, content-length, and the encoding/keep-alive set). A
-    # transparent relay is required because some providers select their request
-    # schema from a header, so an allowlist that drops it breaks a valid body.
-    # Set an explicit list only to deliberately restrict what leaves the machine.
+
     forward_headers: list[str] | None = None
 
 
@@ -605,12 +575,8 @@ class CountTokensCacheConfig(StrictModel):
 
 
 class GatewayConfig(StrictModel):
-    # Opt-in agent-CLI gateway: relays Anthropic Messages and OpenAI Responses
-    # traffic through the same scrub/restore engine. The client authenticates
-    # itself to the upstream with its own token; PrivAiTe neither injects nor
-    # validates credentials on gateway routes. Off by default so nothing about
-    # the proxy changes when disabled.
     enabled: bool = False
+    stage_timings: bool = False
     count_tokens_cache: CountTokensCacheConfig = Field(default_factory=CountTokensCacheConfig)
     anthropic: GatewayUpstreamConfig = Field(
         default_factory=lambda: GatewayUpstreamConfig(base_url="https://api.anthropic.com/v1")
@@ -627,3 +593,9 @@ class PrivAiTeConfig(StrictModel):
     pii: PIIConfig = Field(default_factory=PIIConfig)
     gateway: GatewayConfig = Field(default_factory=GatewayConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+    @model_validator(mode="after")
+    def validate_adaptive_workers(self) -> PrivAiTeConfig:
+        if self.pii.adaptive.enabled and self.server.workers != 1:
+            raise ValueError("Adaptive requires exactly one server worker")
+        return self

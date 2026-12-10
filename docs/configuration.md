@@ -104,6 +104,7 @@ scanned surface and limits: [gateway.md](gateway.md).
 ```yaml
 gateway:
   enabled: false    # default: off, the routes do not exist
+  stage_timings: false  # optional per-request timing logs (see gateway.md)
   anthropic:
     base_url: "https://api.anthropic.com/v1"
   openai_responses:                            # beta (Codex)
@@ -293,6 +294,31 @@ calls outside a shared scope do not retain predictions between them. Concurrent
 requests have separate caches. This optimization helps repeated content, not a
 stream of entirely new windows; set `deduplicate_windows: false` for an A/B check.
 
+### Repeated MiniLM windows across requests
+
+MiniLM can additionally reuse identical input windows across requests to the
+same detector instance. This is useful when common instructions are embedded
+inside otherwise different messages, rather than sent as separate identical
+leaves that the detection cache already handles.
+
+```yaml
+pii:
+  detectors:
+    minilm:
+      deduplicate_windows: true
+      shared_window_cache_max_windows: 1024  # default: 0 (off)
+      shared_window_cache_ttl_seconds: 300   # TTL from insertion, not last hit
+```
+
+The shared LRU replaces MiniLM's request-local window cache when enabled;
+other detectors are unchanged. Expired entries are never reused and are swept
+on the next cache write; shutdown or model reinitialization clears the cache.
+The exact input, model, decoding, current-text offsets and per-request policy
+remain unchanged. Concurrent misses can still run the same window twice.
+This option extends the lifetime of derived detection metadata and introduces
+a cross-user timing side channel; see the [threat model](threat-model.md).
+Leave it off when that tradeoff is unacceptable.
+
 ### Repeated text across requests
 
 Agent CLIs (Claude Code, Codex) resend the entire growing conversation on every
@@ -324,6 +350,11 @@ not, so a cached detection still blocks and still fails closed. A change to any
 detector setting changes the cache key fingerprint, so stale results are never
 served after a config change.
 
+In the Adaptive Fast production profile, the same bounded cache holds raw
+rule spans independently of signature revisions. A signature revision
+invalidates the merged verdict, not the detector results. Structured-secret
+span metadata is also reused by request-local credential propagation.
+
 Why it is off by default: with the cache enabled, PII-derived metadata (hashes,
 positions, types) survives in process memory up to `ttl_seconds` after a
 request ends, instead of nothing outliving the request. An expired entry is
@@ -335,6 +366,82 @@ including the multi-user dedup timing side channel, is spelled out in the
 [threat model](threat-model.md). Enable it if you use the
 [agent CLI gateway](gateway.md) or any client that resends conversation
 history; leave it off if the stricter memory posture matters more than latency.
+
+## Adaptive Fast production profile
+
+The production baseline uses one external MiniLM learner and a shared local
+signature store. The synchronous path is limited to structured secret rules,
+contextual names, configured dictionaries and custom patterns, selected
+structured regexes and known signatures. No model inference or NLP
+tokenization runs in a proxy. Background learning cannot repair an already
+forwarded request; unknown PII and unrecognized credentials or names may
+pass before learning, and some values may remain unsearchable.
+
+Use the following policy on every proxy in the same trusted deployment:
+
+```yaml
+pii:
+  preset: minilm
+  on_error: block
+  detection_cache:
+    enabled: true
+  detectors:
+    presidio:
+      nlp_engine: blank
+      languages: [en]
+  adaptive:
+    enabled: true
+    pre_scan: false
+    foreground_profile: fast
+    external_learner: true
+    learning: true
+    database_read_only: true
+    database: /state/signatures.db
+    key_file: /key/signatures.key
+    cache_bytes: 104857600
+    queue_disk_bytes: 1073741824
+```
+
+Start the single local learner before the proxies, using the same database,
+key and queue budget. Keep its HTTP endpoint private; proxies communicate
+through the local database and disk queue, not through a learning HTTP call.
+The Compose environment settings are `PRIVAITE_ADAPTIVE_PRE_SCAN=false` and
+`PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast`. Configuration changes require a
+restart. The state volume must support SQLite locking, rather than a synced
+folder. Mount the key read-only in the proxies; keep state and key outside Git.
+Use separate deployments, databases and keys for unrelated tenants.
+
+The profile requires one server worker per proxy, union merging,
+`on_error: block`, no blocked entity types or per-proxy allow lists, and
+mandatory structured-secret and contextual-name rules. Keep the MiniLM
+preset in the proxy configuration; the external learner owns the model.
+The configured structured entity filters and thresholds still apply.
+
+**Foreground:** exact case-sensitive signatures match maximal words or phrases
+of up to four words and 128 characters. The SQLite store holds HMAC digests,
+entity types and candidate shape metadata, never source values. The signature
+LRU budget is 100 MiB by default (`cache_bytes`), not an RSS limit. External
+commits invalidate the merged verdict; raw rule spans stay cacheable.
+Detection, signature lookup and anonymization failures block forwarding.
+
+**Learning:** each proxy durably enqueues text and effective span metadata
+in `<database>.learning-queue.sqlite3`, after foreground anonymization. Jobs
+are AES-256-GCM ciphertext; encryption and deduplication keys are derived
+separately from the private signature key. Transactional deduplication
+includes foreground coverage and shares one capacity budget across proxies.
+The learner consumes one job at a time, commits signatures, then deletes the
+job. Unfinished jobs survive restart and failed jobs are retried. A paused
+learner does not stop enqueueing or foreground detection. A full or failed
+queue may reject work; it cannot disable mandatory foreground rules.
+
+The backlog budget is 1 GiB by default (`queue_disk_bytes`, range 1 byte?10
+GiB), not a filesystem quota. Keep the queue in the private local state volume,
+outside backups and synchronization. Producer `/stats` reports local submission
+counters and the shared backlog; learner `/stats` reports actual learning and
+processing errors. Inspection reports the foreground verdict and does not enqueue.
+See the [threat model](threat-model.md#adaptive-fast-production-profile).
+The [production baseline](superpowers/adaptive-canary-350k-8agents.md) records
+acceptance and the reproducible long-context canary.
 
 ## Custom regex patterns
 
@@ -572,6 +679,8 @@ pii:
     minilm:
       backend: onnx_int8     # onnx (default), onnx_int8, coreml
       onnx_intra_op_num_threads: 4  # optional CPU thread budget; null = automatic
+      onnx_window_workers: 1  # shared parallel window workers; 1 = sequential
+      onnx_allow_spinning: true  # false reduces CPU use while waiting
       score_threshold: 0.0   # the evaluated argmax decoding; raise to mask less
       # label_mapping: drop a type to stop masking it, rename one to change its placeholder
     presidio:
@@ -586,6 +695,13 @@ ONNX CPU session (both `onnx` and `onnx_int8`), with one inter-op thread. Omit i
 or set it to `null` to keep ONNX Runtime's automatic thread selection. It does
 not affect `coreml` or the number of concurrent detection requests. Tune it for
 your CPU and workload.
+`onnx_window_workers` opts into parallel ONNX window inference when greater
+than one. The worker pool is shared by all requests to the detector, with
+at most that many windows submitted per text at a time. Window geometry,
+coverage, and stitching order stay unchanged; tune the worker count and
+intra-op thread budget together. `onnx_allow_spinning: false` disables ONNX
+Runtime thread spinning, reducing idle CPU use at a potential latency cost
+for short inputs. Both options leave Core ML unchanged.
 `nlp_engine: blank` loads no spaCy model: the pattern recognizers and
 PrivAiTe's own recognizers still run, but spaCy's named entities are gone, so a
 name with no cue around it is left to the model. It is the faster choice on

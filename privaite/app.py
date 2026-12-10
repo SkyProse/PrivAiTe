@@ -106,9 +106,20 @@ def create_app(config: PrivAiTeConfig | None = None) -> FastAPI:
     app.include_router(api_router)
 
     from privaite.gateway import build_gateway_router
+    from privaite.gateway.count_cache import CountTokensCache
 
-    gateway_router = build_gateway_router(config)
+    count_cache = (
+        CountTokensCache(config.gateway.count_tokens_cache)
+        if config.gateway.enabled and config.gateway.count_tokens_cache.enabled
+        else None
+    )
+    app.state.count_tokens_cache = count_cache
+    gateway_router = build_gateway_router(config, count_cache)
     if gateway_router is not None:
         app.include_router(gateway_router)
+        if config.gateway.stage_timings:
+            from privaite.gateway.timings import GatewayTimingMiddleware
+
+            app.add_middleware(GatewayTimingMiddleware)
 
     return app

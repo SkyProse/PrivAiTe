@@ -60,6 +60,21 @@ them as invariants, not suggestions.
    moves (a container sharing the image's network namespace, `tcpdump` on port
    53 and on outgoing SYNs, then `privaite verify` and a proxy start).
 
+## Production baseline: Adaptive Fast
+
+Direct and Router use one shared local learner: `adaptive.enabled: true`,
+`pre_scan: false`, `foreground_profile: fast`, `external_learner: true`,
+`learning: true`, `database_read_only: true`. Only the learner loads MiniLM
+and writes signatures; the proxies run mandatory rules, known signatures,
+configured name dictionaries and custom patterns, then durably enqueue
+encrypted jobs. Do not add a second model-owning learner or move inference
+onto the synchronous path. Preserve coverage-aware deduplication, transactional
+capacity accounting, restart recovery, and acknowledgement after successful
+learning. Fail closed on foreground detection/signature/anonymization errors.
+Queue failure is separately observable. Unknown values may pass before
+learning and not every value can be learned; never claim universal coverage.
+Keep the current production policy, canary and rollback procedure in sync.
+
 ## What is and isn't scanned (know the surface)
 
 Scanned: `messages[].content` (string, multimodal text parts, or bare strings in a

@@ -186,6 +186,24 @@ def test_cache_is_bounded_and_close_prevents_repopulation():
     assert not cache._entries
 
 
+def test_ttl_does_not_refresh_on_hit_and_purges_on_write(monkeypatch):
+    from privaite.pii import window_cache
+
+    now = 0.0
+    monkeypatch.setattr(window_cache, "monotonic", lambda: now, raising=False)
+    cache = WindowCache(max_windows=2, ttl_seconds=5)
+    value = ((0,), (1.0,))
+    cache.put(b"a", value)
+    cache.put(b"b", value)
+    now = 4.0
+    assert cache.get(b"a") == value
+    now = 5.0
+    assert cache.get(b"a") is None
+    cache.put(b"c", value)
+    assert set(cache._entries) == {b"c"}
+    assert cache.get(b"c") == value
+
+
 @pytest.mark.asyncio
 async def test_reused_predictions_use_live_zero_width_offsets_and_attention_mask():
     detector = counting_detector()

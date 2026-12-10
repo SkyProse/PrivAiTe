@@ -94,6 +94,7 @@ def make_gateway_app(
     detector: PIIDetector | None = None,
     block_entities: list[str] | None = None,
     count_cache: bool = False,
+    stage_timings: bool = False,
 ):
     config = PrivAiTeConfig(
         server=ServerConfig(host="127.0.0.1", port=8400),
@@ -109,6 +110,7 @@ def make_gateway_app(
         gateway=GatewayConfig.model_validate(
             {
                 "enabled": gateway_enabled,
+                "stage_timings": stage_timings,
                 **({"count_tokens_cache": {"enabled": True}} if count_cache else {}),
             }
         ),

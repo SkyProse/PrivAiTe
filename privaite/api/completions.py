@@ -75,6 +75,7 @@ async def completions(
         _anonymize,
         config,
         logger,
+        request,
     )
     if error is not None:
         return error

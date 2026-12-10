@@ -20,6 +20,7 @@ import os
 import shutil
 import sys
 import unicodedata
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,12 @@ from privaite.pii.detector_onnx import (
     decode_bioes_spans,
 )
 from privaite.pii.entity import PIIEntity
-from privaite.pii.window_cache import current_window_cache, inference_request
+from privaite.pii.window_cache import (
+    TokenPredictions,
+    WindowCache,
+    current_window_cache,
+    inference_request,
+)
 
 logger = logging.getLogger("privaite.pii.detector_minilm")
 
@@ -174,14 +180,14 @@ def materialize_package(files: list[Path], package: str) -> Path:
     no download) or copies where the filesystem refuses a link. ``files`` are the
     package's files as the hub returned them, ``package`` its path in the repo."""
     prefix = package.rstrip("/") + "/"
-    root = Path(str(files[0]).split(prefix, 1)[0])  # the snapshot (or local) folder
+    root = Path(files[0].as_posix().split(prefix, 1)[0])  # the snapshot (or local) folder
     if root.parent.name != "snapshots":  # not the hub cache: real files already
         return root / package
     # Named after the commit: a commit never changes, so a folder that exists
     # always holds that commit's files, and a new revision gets its own.
     target = root.parent.parent / _MATERIALIZED_DIR / root.name / Path(package).name
     for path in files:
-        dest = target / str(path).split(prefix, 1)[1]
+        dest = target / path.as_posix().split(prefix, 1)[1]
         if dest.exists():
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -209,12 +215,31 @@ class MiniLMDetector(PIIDetector):
         self._id2label: dict[int, str] = {}
         self._runner: Any = None  # the session or Core ML model, for the window cache key
         self._logits: Any = None  # ids -> per-token logits, without the special tokens' rows
+        self._window_workers = config.onnx_window_workers
+        self._window_pool = self._new_window_pool()
+        self._shared_window_cache = self._new_shared_window_cache()
+
+    def _new_shared_window_cache(self) -> WindowCache | None:
+        if self.config.shared_window_cache_max_windows:
+            return WindowCache(
+                self.config.shared_window_cache_max_windows,
+                self.config.shared_window_cache_ttl_seconds,
+            )
+        return None
+
+    def _new_window_pool(self) -> ThreadPoolExecutor | None:
+        if self.config.backend != "coreml" and self._window_workers > 1:
+            return ThreadPoolExecutor(max_workers=self._window_workers, thread_name_prefix="minilm")
+        return None
 
     @property
     def name(self) -> str:
         return "minilm"
 
     async def initialize(self) -> None:
+        self.close_window_cache()
+        self._shared_window_cache = self._new_shared_window_cache()
+
         def _load() -> None:
             from transformers import AutoTokenizer
 
@@ -257,6 +282,8 @@ class MiniLMDetector(PIIDetector):
             self.config.backend,
         )
         await asyncio.to_thread(_load)
+        if self._window_pool is None:
+            self._window_pool = self._new_window_pool()
         logger.info("MiniLM model loaded")
 
     def _load_tokenizer(self, auto_tokenizer: Any) -> Any:
@@ -289,6 +316,9 @@ class MiniLMDetector(PIIDetector):
         if self.config.onnx_intra_op_num_threads is not None:
             options.intra_op_num_threads = self.config.onnx_intra_op_num_threads
             options.inter_op_num_threads = 1
+        if not self.config.onnx_allow_spinning:
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         session = ort.InferenceSession(
             str(model_path), sess_options=options, providers=["CPUExecutionProvider"]
         )
@@ -325,7 +355,13 @@ class MiniLMDetector(PIIDetector):
         if self._logits is None or self._tokenizer is None:
             raise RuntimeError("MiniLMDetector not initialized")
 
-        spans = await asyncio.to_thread(self._run_inference, text)
+        shared_cache = self._shared_window_cache
+        cache = (
+            (shared_cache or current_window_cache()) if self.config.deduplicate_windows else None
+        )
+        spans = await asyncio.to_thread(self._run_inference, text, cache)
+        if shared_cache is not self._shared_window_cache or self._logits is None:
+            raise RuntimeError("MiniLM model changed during inference")
         entities = []
         for span in spans:
             if span["score"] < self.config.score_threshold:
@@ -345,7 +381,7 @@ class MiniLMDetector(PIIDetector):
             )
         return [piece for entity in entities for piece in refine_spans(text, entity)]
 
-    def _run_inference(self, text: str) -> list[dict]:
+    def _run_inference(self, text: str, cache: WindowCache | None) -> list[dict]:
         # XLM-R drops C0/C1 control characters from its offsets (backspace in a
         # progress bar, ESC in coloured output), and the coverage check then
         # blocks the request. Spaces keep every offset into the original text.
@@ -359,21 +395,50 @@ class MiniLMDetector(PIIDetector):
         ranges = _window_ranges(len(ids), _CONTENT_TOKENS, WINDOW_OVERLAP)
         _check_window_coverage(ranges, len(ids))
         _check_text_coverage(offsets, normalized, unscanned_is_harmless)
-        rows = [self._run_window(ids[start:end], offsets[start:end]) for start, end in ranges]
+        pool = self._window_pool
+        if pool is None:
+            rows = [
+                self._window_tokens(self._predict_window(ids[start:end], cache), offsets[start:end])
+                for start, end in ranges
+            ]
+        else:
+            rows = []
+            for i in range(0, len(ranges), self._window_workers):
+                batch = ranges[i : i + self._window_workers]
+                futures: list[Future[TokenPredictions]] = []
+                duplicates: dict[tuple[int, ...], Future[TokenPredictions]] = {}
+                try:
+                    for start, end in batch:
+                        window = ids[start:end]
+                        key = tuple(window) if self.config.deduplicate_windows else None
+                        future = duplicates.get(key) if key is not None else None
+                        if future is None:
+                            future = pool.submit(self._predict_window, window, cache)
+                            if key is not None:
+                                duplicates[key] = future
+                        futures.append(future)
+                finally:
+                    wait(futures)
+                rows.extend(
+                    self._window_tokens(future.result(), offsets[start:end])
+                    for future, (start, end) in zip(futures, batch, strict=True)
+                )
         labels, scores, kept = _stitch_windows(rows, WINDOW_OVERLAP)
         spans = decode_bioes_spans(labels, scores, kept, text, _SEPARATOR_BEARING)
         return _to_whole_words(_with_trailing_marks(spans, text), text)
 
-    def _run_window(self, ids: list[int], offsets: list[tuple[int, int]]) -> _WindowTokens:
+    def _predict_window(self, ids: list[int], cache: WindowCache | None) -> TokenPredictions:
         framed = [self._tokenizer.cls_token_id, *ids, self._tokenizer.sep_token_id]
-        cache = current_window_cache() if self.config.deduplicate_windows else None
         key = None
         if cache is not None:
             raw = np.asarray(framed, dtype=np.int64)
             key = cache.key(self._runner, [("input_ids", raw.shape, raw.tobytes())])
         predictions = cache.get(key) if cache is not None and key is not None else None
         if predictions is None:
-            logits = np.asarray(self._logits(framed), dtype=np.float32)[1:-1]
+            logits = np.asarray(self._logits(framed), dtype=np.float32)
+            if logits.ndim != 2 or logits.shape != (len(framed), len(self._id2label)):
+                raise RuntimeError("Inconsistent MiniLM prediction dimensions")
+            logits = logits[1:-1]
             exp = np.exp(logits - logits.max(axis=-1, keepdims=True))
             probs = exp / exp.sum(axis=-1, keepdims=True)
             predictions = (
@@ -382,6 +447,11 @@ class MiniLMDetector(PIIDetector):
             )
             if cache is not None and key is not None:
                 cache.put(key, predictions)
+        return predictions
+
+    def _window_tokens(
+        self, predictions: TokenPredictions, offsets: list[tuple[int, int]]
+    ) -> _WindowTokens:
         pred_ids, pred_scores = predictions
 
         labels: list[str] = []
@@ -395,7 +465,15 @@ class MiniLMDetector(PIIDetector):
             kept.append((int(start), int(end)))
         return labels, scores, kept
 
+    def close_window_cache(self) -> None:
+        if self._shared_window_cache is not None:
+            self._shared_window_cache.close()
+
     async def shutdown(self) -> None:
+        self.close_window_cache()
+        if self._window_pool is not None:
+            await asyncio.to_thread(self._window_pool.shutdown)
         self._tokenizer = None
         self._runner = None
         self._logits = None
+        self._window_pool = None

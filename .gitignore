@@ -27,3 +27,7 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
+# Private Adaptive backups and key (never commit).
+/local/adaptive/
+*.learning-queue.sqlite3*
+

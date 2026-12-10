@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from privaite.gateway.protocols import Channel, EventPlan, ProtocolSpec
+from privaite.gateway.timings import StageTimings, measure
 from privaite.pii.engine import PIIEngine, PIIProcessingError
 from privaite.pii.mapping import PIIMapping
 from privaite.streaming.buffer import StreamingDeAnonymizer, json_escaped_mapping
@@ -171,6 +172,7 @@ async def restore_sse_stream(
     engine: PIIEngine,
     mapping: PIIMapping,
     spec: ProtocolSpec,
+    timing: StageTimings | None = None,
 ) -> AsyncIterator[str]:
     """Restore an upstream SSE stream event by event, flushing every channel at
     stream end so no held-back text is dropped."""
@@ -180,15 +182,21 @@ async def restore_sse_stream(
         async for line in upstream.aiter_lines():
             if line == "":
                 if pending:
-                    for block in restorer.process_event(pending):
+                    with measure(timing, "restore_ms"):
+                        blocks = restorer.process_event(pending)
+                    for block in blocks:
                         yield block
                     pending = []
                 continue
             pending.append(line)
         if pending:
-            for block in restorer.process_event(pending):
+            with measure(timing, "restore_ms"):
+                blocks = restorer.process_event(pending)
+            for block in blocks:
                 yield block
-        for block in restorer.flush(flush_all=True):
+        with measure(timing, "restore_ms"):
+            blocks = restorer.flush(flush_all=True)
+        for block in blocks:
             yield block
     except PIIProcessingError:
         raise

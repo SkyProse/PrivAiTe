@@ -1,0 +1,6 @@
+# Reuse cached local dependencies and models for a network-isolated canary.
+FROM localhost/privaite:prod
+WORKDIR /app
+ENV PYTHONPATH=/app
+COPY privaite/ /app/privaite/
+COPY scripts/adaptive_canary_benchmark.py /app/scripts/adaptive_canary_benchmark.py

@@ -8,6 +8,7 @@ from typing import Any
 
 from privaite.config.schema import PresidioDetectorConfig
 from privaite.pii.boundaries import refine_boundary
+from privaite.pii.cache import DetectionCache
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity
 
@@ -19,6 +20,7 @@ def build_recognizers(
     custom_patterns: Sequence[Any] = (),
     disabled: Sequence[str] = (),
     russian_names: bool = False,
+    secret_span_cache: DetectionCache | None = None,
 ) -> list[Any]:
     """The recognizers PrivAiTe adds on top of Presidio's own, for one language.
 
@@ -42,7 +44,7 @@ def build_recognizers(
         ContextualNameRecognizer(supported_language=lang),
         FrenchDateRecognizer(supported_language=lang),
         ContextualLocationRecognizer(supported_language=lang),
-        StructuredSecretRecognizer(supported_language=lang),
+        StructuredSecretRecognizer(supported_language=lang, span_cache=secret_span_cache),
     ]
     if russian_names:
         from privaite.pii.recognizer_ru_names import RussianNameRecognizer
@@ -150,9 +152,16 @@ def _use_bundled_suffix_list() -> None:
 
 
 class PresidioDetector(PIIDetector):
-    def __init__(self, config: PresidioDetectorConfig, custom_patterns=None) -> None:
+    def __init__(
+        self,
+        config: PresidioDetectorConfig,
+        custom_patterns=None,
+        *,
+        secret_span_cache: DetectionCache | None = None,
+    ) -> None:
         self.config = config
         self._custom_patterns = custom_patterns or []
+        self._secret_span_cache = secret_span_cache
         self._analyzer: Any = None
         # The recognizers PrivAiTe registers itself, name -> entity types it can
         # emit. Filled by initialize() and used by detect() to exempt them from
@@ -212,12 +221,17 @@ class PresidioDetector(PIIDetector):
             supported_languages=self.config.languages,
         )
 
+        from privaite.pii.recognizer_fast_network import install_fast_network_gates
+
+        install_fast_network_gates(self._analyzer.registry.recognizers)
+
         for lang in self.config.languages:
             for recognizer in build_recognizers(
                 lang,
                 self._custom_patterns,
                 self.config.disabled_recognizers,
                 self.config.russian_names,
+                self._secret_span_cache,
             ):
                 self._analyzer.registry.add_recognizer(recognizer)
                 self._own_recognizers.setdefault(recognizer.name, set()).update(

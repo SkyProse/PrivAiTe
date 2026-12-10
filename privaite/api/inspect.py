@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
 from privaite.api.dependencies import get_config, get_pii_engine
+from privaite.api.pipeline import pre_scan_deadline
 from privaite.config.schema import PrivAiTeConfig
-from privaite.pii.engine import PIIBlockedError, PIIProcessingError
+from privaite.pii.engine import (
+    PIIBlockedError,
+    PIIProcessingError,
+    learning_suppressed,
+    pre_scan_end,
+)
 from privaite.utils.errors import openai_error
 
 # Dry-run inspection: shows what the proxy WOULD redact in a text, so operators
@@ -56,6 +63,24 @@ async def pii_inspect(
     if not isinstance(text, str) or not text:
         return openai_error("'text' (non-empty string) is required", "invalid_request_error", 400)
 
+    token = learning_suppressed.set(True)
+    try:
+        async with pre_scan_deadline(config, request):
+            async with asyncio.timeout_at(pre_scan_end.get()):
+                result = await _inspect_text(text, config, pii_engine)
+                end = pre_scan_end.get()
+                if end is not None and asyncio.get_running_loop().time() >= end:
+                    raise TimeoutError
+                return result
+    except TimeoutError:
+        return openai_error(
+            "PII inspection timed out. Nothing was forwarded.", "server_error", 500, "pii_error"
+        )
+    finally:
+        learning_suppressed.reset(token)
+
+
+async def _inspect_text(text: str, config: PrivAiTeConfig, pii_engine: Any):
     try:
         report = await pii_engine.inspect_text_detailed(text)
     except PIIProcessingError:

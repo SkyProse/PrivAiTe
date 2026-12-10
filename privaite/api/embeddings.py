@@ -72,7 +72,7 @@ async def embeddings(
             # through unchanged (documented limitation).
             return input_text
 
-        result, error = await anonymize_or_error(_anonymize, config, logger)
+        result, error = await anonymize_or_error(_anonymize, config, logger, request)
         if error is not None:
             return error
         if result is not None:

@@ -31,6 +31,7 @@ from privaite.gateway.relay import (
 )
 from privaite.gateway.restore import restore_sse_stream, restore_tree
 from privaite.gateway.scrub import scrub_anthropic_request, scrub_responses_request
+from privaite.gateway.timings import StageTimings, measure
 from privaite.pii.engine import PIIEngine
 from privaite.pii.mapping import PIIMapping
 from privaite.utils.errors import openai_error
@@ -40,7 +41,9 @@ logger = logging.getLogger("privaite.gateway")
 ScrubFn = Callable[[PIIEngine, dict[str, Any]], Awaitable[tuple[dict[str, Any], PIIMapping]]]
 
 
-def build_gateway_router(config: PrivAiTeConfig) -> APIRouter | None:
+def build_gateway_router(
+    config: PrivAiTeConfig, count_cache: CountTokensCache | None
+) -> APIRouter | None:
     """The gateway routes, or None when gateway mode is disabled (the app is
     then byte-for-byte identical to a gateway-less build)."""
     if not config.gateway.enabled:
@@ -52,15 +55,10 @@ def build_gateway_router(config: PrivAiTeConfig) -> APIRouter | None:
     )
     for spec, upstream, scrub in wiring:
         for local_path, upstream_path in spec.routes:
-            count_cache = (
-                CountTokensCache(config.gateway.count_tokens_cache)
-                if local_path == "/v1/messages/count_tokens"
-                and config.gateway.count_tokens_cache.enabled
-                else None
-            )
+            route_cache = count_cache if local_path == "/v1/messages/count_tokens" else None
             router.add_api_route(
                 local_path,
-                _make_handler(spec, upstream, upstream_path, scrub, count_cache),
+                _make_handler(spec, upstream, upstream_path, scrub, route_cache),
                 methods=["POST"],
                 response_model=None,
             )
@@ -90,6 +88,7 @@ async def _gateway_call(
     count_cache: CountTokensCache | None,
 ) -> Response:
     config = get_config(request)
+    timing: StageTimings | None = getattr(request.state, "gateway_timing", None)
     engine = get_pii_engine(request)
     raw = await request.body()
     mapping: PIIMapping | None = None
@@ -101,8 +100,12 @@ async def _gateway_call(
         try:
             body = json.loads(raw)
         except ValueError:
+            if count_cache is not None:
+                count_cache.record("bypass_body")
             return openai_error("Request body must be valid JSON.", "invalid_request_error", 400)
         if not isinstance(body, dict):
+            if count_cache is not None:
+                count_cache.record("bypass_body")
             return openai_error("Request body must be a JSON object.", "invalid_request_error", 400)
         wants_stream = bool(body.get("stream"))
 
@@ -114,11 +117,19 @@ async def _gateway_call(
         # Fail closed: on a scrub error the request is rejected here and nothing
         # is forwarded (unless pii.on_error is the explicit "allow" opt-out, in
         # which case resolve_input hands back the raw body).
-        payload, mapping, error = await resolve_input(True, body, _anonymize, config, logger)
+        with measure(timing, "scrub_ms"):
+            payload, mapping, error = await resolve_input(
+                True, body, _anonymize, config, logger, request
+            )
         if error is not None:
+            if count_cache is not None:
+                count_cache.record("bypass_scrub")
             return error
         content = json.dumps(payload, ensure_ascii=False).encode()
         cacheable = count_cache is not None and mapping is not None and cacheable_body(payload)
+
+    if count_cache is not None and not cacheable:
+        count_cache.record("bypass_scrub" if mapping is None else "bypass_body")
 
     url = upstream.base_url.rstrip("/") + upstream_path
     headers = forward_request_headers(request.headers, upstream.forward_headers)
@@ -133,10 +144,13 @@ async def _gateway_call(
             if count is not None:
                 logger.info("gateway %s -> 200 (count cache hit)", request.url.path)
                 return JSONResponse({"input_tokens": count})
-    upstream_resp = await send_upstream(
-        request.app.state.gateway_client, url, request.url.query, headers, content
-    )
+    with measure(timing, "upstream_ms"):
+        upstream_resp = await send_upstream(
+            request.app.state.gateway_client, url, request.url.query, headers, content
+        )
     if isinstance(upstream_resp, JSONResponse):
+        if count_cache is not None and cache_key is not None:
+            count_cache.record("transport_error")
         return upstream_resp
 
     do_restore = (
@@ -173,14 +187,22 @@ async def _gateway_call(
     )
 
     if is_stream:
+        if count_cache is not None and cache_key is not None:
+            count_cache.record(count_cache.response_rejection(upstream_resp) or "response_shape")
         return StreamingResponse(
-            restore_sse_stream(upstream_resp, engine, mapping, spec),
+            restore_sse_stream(upstream_resp, engine, mapping, spec, timing),
             status_code=upstream_resp.status_code,
             headers={**resp_headers, **SSE_HEADERS},
         )
 
-    data = await upstream_resp.aread()
-    await upstream_resp.aclose()
+    try:
+        data = await upstream_resp.aread()
+    except BaseException:
+        if count_cache is not None and cache_key is not None:
+            count_cache.record("incomplete_response")
+        raise
+    finally:
+        await upstream_resp.aclose()
     if count_cache is not None and cache_key is not None:
         count_cache.remember(cache_key, upstream_resp, data)
     try:
@@ -190,7 +212,8 @@ async def _gateway_call(
         # from these APIs, relay it unchanged.
         return Response(content=data, status_code=upstream_resp.status_code, headers=resp_headers)
     try:
-        restored = restore_tree(engine, parsed, mapping, spec.skip_restore_types)
+        with measure(timing, "restore_ms"):
+            restored = restore_tree(engine, parsed, mapping, spec.skip_restore_types)
     except Exception:
         # Withhold the response rather than relay a half-restored body, and keep
         # the documented error shape: an unexpected restore failure used to reach

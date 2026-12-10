@@ -167,3 +167,118 @@ async def test_count_cache_handles_scrubbed_content_and_drops_old_response_heade
         second = await client.post(PATH, json=body, headers=HEADERS)
         assert second.json() == {"input_tokens": 17}
         assert "request-id" not in second.headers
+
+
+async def test_count_cache_diagnostics_classify_requests_and_responses():
+    app, upstream = make_gateway_app(count_cache=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        upstream.set_json({"input_tokens": 123})
+        await client.post(PATH, json=BODY, headers=HEADERS)
+        await client.post(PATH, json=BODY, headers=HEADERS)
+        upstream.headers["cache-control"] = "no-store"
+        await client.post(PATH, json=BODY, headers={**HEADERS, "x-request-id": "different"})
+        upstream.set_json({"input_tokens": 123, "other": 1})
+        await client.post(PATH, json={**BODY, "model": "different"}, headers=HEADERS)
+        await client.post(PATH, json={**BODY, "stream": True}, headers=HEADERS)
+        await client.post(PATH, json=BODY)
+        counters = (await client.get("/stats")).json()["count_tokens_cache"]
+        assert counters["hit"] == 1
+        assert counters["miss"] == 3
+        assert counters["stored"] == 1
+        assert counters["response_policy"] == 1
+        assert counters["response_shape"] == 1
+        assert counters["bypass_body"] == 1
+        assert counters["bypass_credentials"] == 1
+        assert counters["same_request"] == 1
+        assert counters["body_changed"] == 1
+        assert counters["headers_changed"] == 2
+
+
+async def test_count_cache_diagnostics_do_not_grow_with_unique_requests():
+    app, upstream = make_gateway_app(count_cache=True)
+    app.state.config.gateway.count_tokens_cache.max_entries = 2
+    upstream.set_json({"input_tokens": 123})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        before = (await client.get("/stats")).json()["count_tokens_cache"]
+        for i in range(20):
+            await client.post(PATH, json={**BODY, "model": str(i)}, headers=HEADERS)
+            await client.post(PATH, json={**BODY, f"field_{i}": i}, headers=HEADERS)
+        after = (await client.get("/stats")).json()["count_tokens_cache"]
+        assert after.keys() == before.keys()
+        assert after["miss"] == after["stored"] == after["bypass_body"] == 20
+        assert after["body_changed"] == 19
+        assert after["headers_changed"] == 1  # content-length changes at 10
+        assert after["entries"] == 2
+        assert max(after.values()) <= 2**64 - 1
+
+
+async def test_count_cache_diagnostics_reset_and_saturate():
+    app, upstream = make_gateway_app(count_cache=True)
+    cache = app.state.count_tokens_cache
+    cache._counters["bypass_body"] = 2**64 - 1
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(PATH, json={**BODY, "extra": True}, headers=HEADERS)
+        assert (await client.get("/stats")).json()["count_tokens_cache"]["bypass_body"] == 2**64 - 1
+    fresh, _ = make_gateway_app(count_cache=True)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fresh), base_url="http://test"
+    ) as client:
+        assert (await client.get("/stats")).json()["count_tokens_cache"]["bypass_body"] == 0
+
+
+@pytest.mark.parametrize(
+    "status, policy, reason",
+    [
+        (429, False, "response_status"),
+        (200, True, "response_policy"),
+        (200, False, "response_shape"),
+    ],
+)
+async def test_count_cache_diagnostics_classify_restored_sse(status, policy, reason):
+    app, upstream = make_gateway_app(count_cache=True)
+    upstream.set_sse([])
+    upstream.status = status
+    if policy:
+        upstream.headers["cache-control"] = "no-store"
+    body = {**BODY, "messages": [{"role": "user", "content": "mail marie@acme.com"}]}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.post(PATH, json=body, headers=HEADERS)).status_code == status
+        counters = (await client.get("/stats")).json()["count_tokens_cache"]
+        assert counters[reason] == 1
+        assert counters["stored"] == 0
+
+
+async def test_count_cache_diagnostics_count_incomplete_buffered_response():
+    app, _ = make_gateway_app(count_cache=True)
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"input_tokens":'
+            raise httpx.ReadError("interrupted")
+
+    await app.state.gateway_client.aclose()
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, stream=BrokenStream(), headers={"content-type": "application/json"}
+            )
+        )
+    ) as upstream:
+        app.state.gateway_client = upstream
+        body = {**BODY, "messages": [{"role": "user", "content": "mail marie@acme.com"}]}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            assert (await client.post(PATH, json=body, headers=HEADERS)).status_code == 500
+            counters = (await client.get("/stats")).json()["count_tokens_cache"]
+            assert counters["incomplete_response"] == 1
+            assert counters["stored"] == 0

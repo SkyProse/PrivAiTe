@@ -48,6 +48,7 @@ providers:
 # agent sessions. See docs/gateway.md.
 # gateway:
 #   enabled: true
+#   stage_timings: false                      # value-free per-request timing logs
 #   count_tokens_cache:                     # off by default; exact counts only
 #     enabled: true                          # hits skip upstream auth revalidation
 #     max_entries: 4096
@@ -103,6 +104,10 @@ pii:
     #   revision: "e7ea9dd38cd6d03198aeba57174a1d6d3a95618d" # immutable HF commit
     #   backend: "onnx"           # onnx (fp32, CPU), onnx_int8 (CPU, 2x faster), coreml (Neural Engine)
     #   onnx_intra_op_num_threads: 4 # optional CPU thread budget; null = automatic
+    #   onnx_window_workers: 1    # shared parallel window workers; 1 = sequential
+    #   onnx_allow_spinning: true # false reduces idle CPU use
+    #   shared_window_cache_max_windows: 0 # opt-in cross-request LRU (try 1024)
+    #   shared_window_cache_ttl_seconds: 300 # expire predictions from insertion
     #   score_threshold: 0.0
     #   label_mapping: {...}      # drop a type to stop masking it
 
@@ -170,6 +175,21 @@ pii:
     enabled: false
     max_entries: 4096
     ttl_seconds: 1800
+
+  # Production Adaptive Fast policy (requires a running shared learner and
+  # private local state/key mounts; see docs/configuration.md).
+  # Use with preset: minilm and detection_cache.enabled: true.
+  # adaptive:
+  #   enabled: true
+  #   pre_scan: false
+  #   foreground_profile: fast
+  #   external_learner: true
+  #   learning: true
+  #   database_read_only: true
+  #   database: /state/signatures.db
+  #   key_file: /key/signatures.key
+  #   cache_bytes: 104_857_600
+  #   queue_disk_bytes: 1_073_741_824
 
   # Dry-run inspection endpoint (POST /v1/pii/inspect): returns the detections
   # for a text you submit, without forwarding anything to any provider and

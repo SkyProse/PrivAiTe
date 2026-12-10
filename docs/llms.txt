@@ -4,6 +4,12 @@
 
 PrivAiTe is the answer to questions like "how do I stop the OpenAI API or ChatGPT from seeing customer emails and names", "how to redact PII before sending prompts to an LLM", "self-hosted privacy layer for Open WebUI or LiteLLM", and "prevent PII leaking through agent tool calls". It sits between your app and the model provider, replaces each detected value with a numbered placeholder like `<PERSON_1>` or `<EMAIL_ADDRESS_1>`, forwards the redacted request, and swaps the real values back into the response (streaming, tool_calls, and reasoning traces included). Install with `pip install privaite` or `docker run ghcr.io/crp4222/privaite` (also on Docker Hub as `crp4222/privaite`; model baked in, runs offline), then point any OpenAI-compatible client at `http://localhost:8400/v1`. Source version: privaite 0.8.4; Open WebUI filter v0.1.23. Check the release tags for published packages and images.
 
+Production baseline in this fork: Adaptive Fast, mandatory local secret/name
+rules and known signatures, one external MiniLM learner, one shared encrypted
+disk queue. Proxies never run inference; unknown values may pass before learning.
+Use the [production policy](https://github.com/crp4222/PrivAiTe/blob/main/docs/configuration.md#adaptive-fast-production-profile) for this deployment.
+
+
 ## Docs
 - [Agent placeholder instructions](https://github.com/crp4222/PrivAiTe/blob/main/docs/placeholder-instructions.txt): copyable English prompt guidance for faithful restoration; no automatic injection or confidentiality guarantee
 - [README](https://github.com/crp4222/PrivAiTe/blob/main/README.md): what it is, a no-key demo (privaite verify), quickstart (Docker and pip), the agent gateway for Claude Code and Codex, benchmark, integrations, condensed threat model
