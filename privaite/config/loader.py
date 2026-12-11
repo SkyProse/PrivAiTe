@@ -62,6 +62,29 @@ def _apply_adaptive_pre_scan(raw: object) -> object:
     return raw
 
 
+def _apply_session_restore(raw: object) -> object:
+    enabled = os.environ.get("PRIVAITE_SESSION_RESTORE")
+    if enabled is None:
+        return raw
+    if enabled.lower() not in ("true", "false"):
+        raise ValueError("PRIVAITE_SESSION_RESTORE must be true or false")
+    if not isinstance(raw, dict):
+        return raw
+    pii = raw.setdefault("pii", {})
+    if not isinstance(pii, dict):
+        return raw
+    restore = pii.setdefault("session_restore", {})
+    if isinstance(restore, dict):
+        restore["enabled"] = enabled.lower() == "true"
+        for field, env in (
+            ("database", "PRIVAITE_SESSION_RESTORE_DATABASE"),
+            ("key_file", "PRIVAITE_SESSION_RESTORE_KEY_FILE"),
+        ):
+            if env in os.environ:
+                restore[field] = os.environ[env]
+    return raw
+
+
 def load_config(path: str | Path | None = None) -> PrivAiTeConfig:
     # override=False so the explicit environment (e.g. PRIVAITE_CONFIG_PATH set by
     # the CLI from --config) wins over .env; .env only fills in variables that are
@@ -83,12 +106,12 @@ def load_config(path: str | Path | None = None) -> PrivAiTeConfig:
             "No config file at default path %s; starting with built-in defaults (0 providers)",
             path,
         )
-        return PrivAiTeConfig.model_validate(_apply_adaptive_pre_scan({}))
+        return PrivAiTeConfig.model_validate(_apply_session_restore(_apply_adaptive_pre_scan({})))
 
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
 
-    interpolated = _apply_adaptive_pre_scan(_interpolate_env_vars(raw))
+    interpolated = _apply_session_restore(_apply_adaptive_pre_scan(_interpolate_env_vars(raw)))
     try:
         return PrivAiTeConfig.model_validate(interpolated)
     except ValidationError as exc:

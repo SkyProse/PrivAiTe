@@ -12,6 +12,7 @@ endpoint modules.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -22,6 +23,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from privaite.config.schema import PrivAiTeConfig
 from privaite.pii.engine import PIIBlockedError, UnsupportedContentError, pre_scan_end
+from privaite.pii.mapping import request_mapping
 from privaite.providers.router import ProviderRouter
 from privaite.utils.errors import openai_error, provider_error_response
 
@@ -226,6 +228,8 @@ async def resolve_input(
     config: PrivAiTeConfig,
     log: logging.Logger,
     request: Request | None = None,
+    *,
+    persist_session: bool = True,
 ) -> tuple[T, Any, JSONResponse | None]:
     """Anonymize an endpoint's input under the fail-closed policy, returning
     (input_to_forward, mapping, error). The input is the ``raw`` payload unchanged
@@ -234,7 +238,36 @@ async def resolve_input(
     """
     if not pii_enabled:
         return raw, None, None
-    result, error = await anonymize_or_error(anonymize, config, log, request)
+
+    async def _scoped_anonymize() -> tuple[T, Any]:
+        store = getattr(request.app.state, "session_restore_store", None) if request else None
+        if request is None or not config.pii.session_restore.enabled and store is None:
+            return await anonymize()
+        if store is None:
+            raise RuntimeError("Session restore store is unavailable")
+        try:
+            local = (
+                request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+            )
+        except ValueError:
+            local = False
+        if not local:
+            raise UnsupportedContentError("Session restore is local-only")
+        try:
+            scope = store.scope(request.headers, config.pii)
+        except ValueError:
+            raise UnsupportedContentError("Invalid local session key") from None
+        scoped = await asyncio.to_thread(store.begin, scope, raw)
+        token = request_mapping.set(scoped)
+        try:
+            payload, mapping = await anonymize()
+        finally:
+            request_mapping.reset(token)
+        if mapping is not scoped:
+            raise RuntimeError("Session mapping was not used")
+        return payload, await asyncio.to_thread(store.finish, scoped, persist_session)
+
+    result, error = await anonymize_or_error(_scoped_anonymize, config, log, request)
     if error is not None:
         return raw, None, error
     if result is None:

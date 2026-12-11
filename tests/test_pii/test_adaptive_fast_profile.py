@@ -5,6 +5,7 @@ from privaite.config.loader import load_config
 from privaite.config.schema import PIIConfig
 from privaite.pii.engine import PIIEngine, PIIProcessingError
 from privaite.pii.entity import PIIEntity
+from privaite.pii.signatures import SignatureStore
 
 
 def _config(tmp_path, **adaptive):
@@ -48,6 +49,34 @@ def test_compose_foreground_override(tmp_path, monkeypatch):
 
 def test_default_foreground_profile_is_unchanged():
     assert PIIConfig().adaptive.foreground_profile == "standard"
+
+
+@pytest.mark.parametrize("profile,masks_date", [("fast", False), ("standard", True)])
+async def test_adaptive_date_signatures_and_overlapping_secrets(tmp_path, profile, masks_date):
+    raw = _config(tmp_path, foreground_profile=profile, learning=False, database_read_only=True)
+    config = PIIConfig.model_validate(raw)
+    date = "14 December"
+    text = f"Plan for {date}."
+    offset = text.index(date)
+    date_span = PIIEntity("DATE_TIME", date, offset, offset + len(date), 0.99, "fixture")
+    with SignatureStore(config.adaptive.database, b"k" * 32) as writer:
+        writer.learn(text, [date_span])
+        engine = PIIEngine(config)
+        await engine.initialize()
+        try:
+            masked, _ = await engine.scrub_document(text)
+            assert (date not in masked) is masks_date
+            secret = "December"
+            start = text.index(secret)
+            writer.learn(
+                text, [PIIEntity("SECRET", secret, start, start + len(secret), 0.99, "fixture")]
+            )
+            if not masks_date:
+                masked, mapping = await engine.scrub_document(text)
+                assert masked == "Plan for 14 <SECRET_1>."
+                assert engine.restore_document(masked, mapping) == text
+        finally:
+            await engine.shutdown()
 
 
 async def test_fast_engine_scrubs_without_nlp_and_learns_other_pii(tmp_path, monkeypatch):

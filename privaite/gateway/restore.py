@@ -15,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from privaite.gateway.diagnostics import VisibleStreamObserver, observe_text
 from privaite.gateway.protocols import Channel, EventPlan, ProtocolSpec
 from privaite.gateway.timings import StageTimings, measure
 from privaite.pii.engine import PIIEngine, PIIProcessingError
@@ -61,14 +62,22 @@ def _restore_json_arguments(engine: PIIEngine, arguments: str, mapping: PIIMappi
     byte-identical passthrough is kept."""
     plain = engine.restore_document(arguments, mapping)
     if plain == arguments:
-        return arguments
+        if "\\" not in arguments:
+            return arguments
+        if "\\u" not in arguments and not engine.config.deanonymization.fuzzy_matching:
+            if all(
+                fake.startswith("<")
+                and fake.endswith(">")
+                and fake[1:-1].replace("_", "").isalnum()
+                for fake in mapping.get_all_fakes()
+            ):
+                return arguments
     try:
         parsed = json.loads(arguments)
     except ValueError:
-        # Not JSON: the plain string restore is all there is.
         return plain
     restored = restore_tree(engine, parsed, mapping, frozenset())
-    return json.dumps(restored, ensure_ascii=False)
+    return arguments if restored == parsed else json.dumps(restored, ensure_ascii=False)
 
 
 def _sse_block(lines: list[str]) -> str:
@@ -79,11 +88,19 @@ class _SSERestorer:
     """Restores one SSE stream: rewrites data payloads per the protocol's event
     plans and preserves the upstream framing (event: lines, [DONE], comments)."""
 
-    def __init__(self, engine: PIIEngine, mapping: PIIMapping, spec: ProtocolSpec) -> None:
+    def __init__(
+        self,
+        engine: PIIEngine,
+        mapping: PIIMapping,
+        spec: ProtocolSpec,
+        timing: StageTimings | None = None,
+    ) -> None:
         self._engine = engine
         self._mapping = mapping
         self._spec = spec
         self._buffers: dict[Channel, StreamingDeAnonymizer] = {}
+        self._timing = timing if timing is not None and timing.restore_aliases is not None else None
+        self._visible: dict[Channel, VisibleStreamObserver] = {}
 
     def _feed(self, channel: Channel, fragment: str, json_fragment: bool) -> str:
         buffer = self._buffers.get(channel)
@@ -102,6 +119,9 @@ class _SSERestorer:
         out: list[str] = []
         for key in keys:
             remaining = self._buffers[key].flush()
+            observer = self._visible.pop(key, None)
+            if observer is not None:
+                observer.finish(remaining)
             if remaining:
                 name, data = self._spec.flush_event(key, remaining)
                 out.append(f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n")
@@ -139,7 +159,28 @@ class _SSERestorer:
             self._feed_delta(data, plan)
             return json.dumps(data, ensure_ascii=False)
         restored = restore_tree(self._engine, data, self._mapping, self._spec.skip_restore_types)
+        if self._timing is not None and self._spec.name == "openai_responses":
+            self._observe_snapshot(data, restored)
         return json.dumps(restored, ensure_ascii=False)
+
+    def _observe_snapshot(self, data: dict[str, Any], restored: dict[str, Any]) -> None:
+        assert self._timing is not None
+        if data.get("type") == "response.output_text.done":
+            before, after = data.get("text"), restored.get("text")
+            if isinstance(before, str) and isinstance(after, str):
+                observe_text(self._timing.alias_counts("done"), self._mapping, before, after)
+        elif data.get("type") == "response.output_item.done":
+            self._timing.observe_payload(
+                self._mapping,
+                {"output": [data.get("item")]},
+                {"output": [restored.get("item")]},
+                self._spec.name,
+                "item_done",
+            )
+        elif data.get("type") in ("response.completed", "response.incomplete"):
+            self._timing.observe_payload(
+                self._mapping, data.get("response"), restored.get("response"), self._spec.name
+            )
 
     def _feed_delta(self, data: dict[str, Any], plan: EventPlan) -> None:
         parent: Any = data
@@ -148,7 +189,18 @@ class _SSERestorer:
         leaf = plan.path[-1]
         if isinstance(parent, dict) and isinstance(parent.get(leaf), str):
             assert plan.channel is not None
-            parent[leaf] = self._feed(plan.channel, parent[leaf], plan.json_fragment)
+            fragment = parent[leaf]
+            parent[leaf] = self._feed(plan.channel, fragment, plan.json_fragment)
+            if self._timing is not None and plan.channel[0] in (
+                "text",
+                "response.output_text.delta",
+            ):
+                observer = self._visible.get(plan.channel)
+                if observer is None:
+                    observer = self._visible[plan.channel] = VisibleStreamObserver(
+                        self._timing.alias_counts("delta"), self._mapping
+                    )
+                observer.observe(fragment, parent[leaf])
 
     @staticmethod
     def _replace_data(lines: list[str], data_indices: list[int], new_payload: str) -> list[str]:
@@ -176,7 +228,7 @@ async def restore_sse_stream(
 ) -> AsyncIterator[str]:
     """Restore an upstream SSE stream event by event, flushing every channel at
     stream end so no held-back text is dropped."""
-    restorer = _SSERestorer(engine, mapping, spec)
+    restorer = _SSERestorer(engine, mapping, spec, timing)
     try:
         pending: list[str] = []
         async for line in upstream.aiter_lines():

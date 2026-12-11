@@ -89,6 +89,7 @@ async def _gateway_call(
 ) -> Response:
     config = get_config(request)
     timing: StageTimings | None = getattr(request.state, "gateway_timing", None)
+    alias_timing = timing if upstream_path != "/messages/count_tokens" else None
     engine = get_pii_engine(request)
     raw = await request.body()
     mapping: PIIMapping | None = None
@@ -112,6 +113,8 @@ async def _gateway_call(
         async def _anonymize() -> tuple[dict[str, Any], PIIMapping]:
             scrubbed, new_mapping = await scrub(engine, body)
             record_pii_stats(request, new_mapping)
+            if alias_timing is not None:
+                alias_timing.scrub_aliases = new_mapping.alias_count
             return scrubbed, new_mapping
 
         # Fail closed: on a scrub error the request is rejected here and nothing
@@ -119,13 +122,21 @@ async def _gateway_call(
         # which case resolve_input hands back the raw body).
         with measure(timing, "scrub_ms"):
             payload, mapping, error = await resolve_input(
-                True, body, _anonymize, config, logger, request
+                True,
+                body,
+                _anonymize,
+                config,
+                logger,
+                request,
+                persist_session=upstream_path != "/messages/count_tokens",
             )
         if error is not None:
             if count_cache is not None:
                 count_cache.record("bypass_scrub")
             return error
         content = json.dumps(payload, ensure_ascii=False).encode()
+        if alias_timing is not None and mapping is not None:
+            alias_timing.restore_aliases = mapping.alias_count
         cacheable = count_cache is not None and mapping is not None and cacheable_body(payload)
 
     if count_cache is not None and not cacheable:
@@ -214,6 +225,8 @@ async def _gateway_call(
     try:
         with measure(timing, "restore_ms"):
             restored = restore_tree(engine, parsed, mapping, spec.skip_restore_types)
+            if alias_timing is not None:
+                alias_timing.observe_payload(mapping, parsed, restored, spec.name)
     except Exception:
         # Withhold the response rather than relay a half-restored body, and keep
         # the documented error shape: an unexpected restore failure used to reach

@@ -123,7 +123,7 @@ Macro average over the 3 corpora of [privaite-bench](https://github.com/crp4222/
 
 ## Threat model
 
-PrivAiTe does **local pseudonymization**, not anonymization: the real-to-placeholder mapping lives in memory for the duration of a request. It protects against the provider storing, training on or logging your raw values: for everything the detector catches, the provider receives placeholders, in message text, tool-call arguments and multimodal text. It does not protect against:
+PrivAiTe does **local pseudonymization**, not anonymization: by default the real-to-placeholder mapping lives in memory for the duration of a request. The opt-in loopback-only persistent restoration store retains encrypted reversible mappings for up to seven days since issuance. It protects against the provider storing, training on or logging your raw values: for everything the detector catches, the provider receives placeholders, in message text, tool-call arguments and multimodal text. It does not protect against:
 
 - **Missed detections.** Detection is statistical; a value it does not recognize reaches the provider (see the [benchmark](https://github.com/crp4222/PrivAiTe#benchmark)).
 - **Unrecognized secret formats:** unknown field names, encoded or split values, bare values without their field context.

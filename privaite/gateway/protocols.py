@@ -135,9 +135,8 @@ _RESPONSES_VERBATIM_EVENTS = frozenset(
 )
 
 
-def _responses_channel_id(data: dict[str, Any]) -> Any:
-    item_id = data.get("item_id")
-    return item_id if item_id is not None else data.get("output_index", 0)
+def _responses_channel(data: dict[str, Any], delta_type: str) -> Channel:
+    return (delta_type, data.get("item_id"), data.get("output_index"), data.get("content_index"))
 
 
 def _responses_classify(data: dict[str, Any]) -> EventPlan:
@@ -145,7 +144,7 @@ def _responses_classify(data: dict[str, Any]) -> EventPlan:
     if etype in _RESPONSES_DELTA_EVENTS:
         return EventPlan(
             "delta",
-            channel=(etype, _responses_channel_id(data)),
+            channel=_responses_channel(data, etype),
             path=("delta",),
             json_fragment=etype in _RESPONSES_JSON_FRAGMENT_EVENTS,
         )
@@ -153,19 +152,21 @@ def _responses_classify(data: dict[str, Any]) -> EventPlan:
         return _VERBATIM
     if etype in _RESPONSES_DONE_EVENTS:
         delta_type = etype[: -len("done")] + "delta"
-        return EventPlan("restore", flush=((delta_type, _responses_channel_id(data)),))
+        return EventPlan("restore", flush=(_responses_channel(data, delta_type),))
     if etype == "response.completed":
         return EventPlan("restore", flush_all=True)
     return _RESTORE
 
 
 def _responses_flush_event(channel: Channel, remaining: str) -> tuple[str, dict[str, Any]]:
-    delta_type, channel_id = channel
+    delta_type, item_id, output_index, content_index = channel
     data: dict[str, Any] = {"type": delta_type, "delta": remaining}
-    if isinstance(channel_id, str):
-        data["item_id"] = channel_id
-    else:
-        data["output_index"] = channel_id
+    if item_id is not None:
+        data["item_id"] = item_id
+    if output_index is not None or item_id is None:
+        data["output_index"] = output_index if output_index is not None else 0
+    if content_index is not None:
+        data["content_index"] = content_index
     return delta_type, data
 
 

@@ -36,7 +36,7 @@ sequenceDiagram
 Gateway routes carry the client's own provider credentials: PrivAiTe neither
 injects nor validates any key there (`PRIVAITE_API_KEYS` applies to the
 OpenAI-compatible endpoints only). The mapping between real values and
-placeholders lives in memory for the length of the request, on your machine.
+placeholders normally lives in memory for the length of the request, on your machine. The opt-in [local persistent restoration](configuration.md#local-persistent-restoration) is the exception.
 
 **The gateway routes are unauthenticated, by design. Know what that means.**
 With `gateway.enabled: true`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
@@ -125,8 +125,8 @@ on disk.
 
 Set `gateway.stage_timings: true` (default `false`) to emit one INFO record
 under `privaite.gateway.timings` for each gateway POST request. The JSON
-message contains only the fixed route, HTTP status, completion flag and
-monotonic durations in milliseconds:
+message contains the fixed route, HTTP status, completion flag, restoration
+counters, and monotonic durations in milliseconds:
 
 - `scrub_ms`: input scrub and policy decision, including failures;
 - `upstream_ms`: provider request through response headers or transport failure;
@@ -140,8 +140,28 @@ Unreached stages are `null`, including upstream on exact count-cache hits.
 received it. An incomplete stream is logged with `complete: false`.
 `status: null` means no response start was observed (an outer error handler
 may still send a 500 response).
-No payload, query, credentials, request ID or entity values are included.
-Timing, route and status metadata can still be correlated with other logs;
+`scrub_aliases` counts distinct reversible aliases in the current scrub map;
+`restore_aliases` counts those available in the response map, including eligible
+local history. A `null` count means the corresponding map was not observed.
+
+`visible_text` contains counts for ordinary message text on the restoration
+path: `known` and `unknown` count upstream numbered-placeholder occurrences
+with and without an exact match in the response map; `remaining` counts
+placeholder-shaped occurrences after restoration. The diagnostic shape is
+`<TYPE_digits>` with a type of 1–100 characters without angle brackets and
+1–64 digits. It does not change matching or replacement. Protected literals
+can be counted as unknown; unknown IDs do not prove model invention or a leak.
+
+Stream `delta` counts join fragments within each text channel. Responses
+snapshots are reported separately as `done` (`output_text.done`), `item_done`
+(`output_item.done`), and `final` (`completed` or `incomplete`);
+non-streaming JSON uses `final`.
+These are alternative views of the same reply, not totals to add. Missing
+views, including an empty `{}` on passthrough, mean not observed, not zero.
+Opaque blocks, reasoning, tool fields, and count-token requests are excluded.
+
+No payload, query, credentials, request ID, alias, hash or entity value is
+included. Timing and count metadata can still be correlated with other logs;
 enable only for diagnostics and apply the operator's log retention policy.
 
 ## Claude Code
@@ -295,6 +315,16 @@ on the machine.
   placeholders, so it sometimes invents a plausible stand-in in its prose (a
   name, an env var name). The invention is silent: if a reply states a
   concrete value the model could not have seen, treat it as made up.
+- **Placeholders from a previous request may stay unresolved.** Numbered
+  placeholders belong to the current request unless local persistent restoration
+  is enabled. If the provider retains old context (for example through
+  `previous_response_id` or opaque compaction items), it may return a
+  placeholder that no longer has a corresponding value in the current map.
+  The proxy cannot recover that value from its signature database, which
+  stores keyed digests rather than originals. Numbers can also be reused for
+  different values in a later request, so a recalled placeholder may be
+  ambiguous even when its number exists in the current map. A global lookup
+  by placeholder number would not resolve that ambiguity.
 - **A redacted value is written back as `[SECRET]`.** The shipped configs
   redact `SECRET` for good ([entity overrides](configuration.md#entity-overrides-per-type-methods)):
   the model reads `[SECRET]`, and when it rewrites that text it writes

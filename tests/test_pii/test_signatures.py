@@ -186,3 +186,159 @@ def test_scan_memo_is_bounded_and_does_not_survive_revision(tmp_path, monkeypatc
         assert len(reader.detect(text)) == 200
         writer.learn(fresh, [entity(fresh)])
         assert len(reader.detect(text)) == 400
+
+
+def test_small_store_uses_complete_budgeted_index(tmp_path, monkeypatch):
+    path = str(tmp_path / "test.db")
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        writer.learn(VALUE, [PIIEntity("SECRET", VALUE, 0, len(VALUE), 0.9, "minilm")])
+        with SignatureStore(path, KEY, cache_bytes=2048, read_only=True) as reader:
+
+            def unexpected(*args):
+                pytest.fail("A complete small index must not use batched SQLite lookup")
+
+            monkeypatch.setattr(reader, "_lookup", unexpected)
+            text = f"{VALUE}; {VALUE.lower()}; Not{VALUE}; {VALUE}"
+            matches = reader.detect(text)
+            assert [(e.text, e.entity_type) for e in matches] == [
+                (VALUE, "PERSON"),
+                (VALUE, "SECRET"),
+                (VALUE, "PERSON"),
+                (VALUE, "SECRET"),
+            ]
+            assert 0 < reader.cache_size <= 2048
+            assert not reader._cache
+            assert reader._index is not None
+            assert all(isinstance(key, bytes) and len(key) == 32 for key in reader._index)
+            reader.close()
+            assert reader.cache_size == 0 and reader._index is None
+
+
+@pytest.mark.parametrize(("budget", "rows"), [(0, 10), (400, 10), (700, 10), (2048, 1)])
+def test_index_budget_or_row_limit_falls_back_without_losing_hits(
+    tmp_path, monkeypatch, budget, rows
+):
+    monkeypatch.setattr(signatures, "_INDEX_MAX_ROWS", rows)
+    path = str(tmp_path / "test.db")
+    with SignatureStore(path, KEY) as writer:
+        for value in (VALUE, "Anotherword Testword"):
+            writer.learn(value, [entity(value)])
+        with SignatureStore(path, KEY, cache_bytes=budget, read_only=True) as reader:
+            text = VALUE + "; Anotherword Testword"
+            assert [e.text for e in reader.detect(text)] == [VALUE, "Anotherword Testword"]
+            assert reader._index is None
+            assert reader.cache_size <= budget
+
+
+def test_index_refreshes_on_external_insert_delete_and_type_change(tmp_path):
+    path = str(tmp_path / "test.db")
+    fresh = "Anotherword Testword"
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            text = VALUE + "; " + fresh
+            assert [e.text for e in reader.detect(text)] == [VALUE]
+            writer.learn(fresh, [entity(fresh)])
+            writer.learn(VALUE, [PIIEntity("SECRET", VALUE, 0, len(VALUE), 0.9, "minilm")])
+            assert [(e.text, e.entity_type) for e in reader.detect(text)] == [
+                (VALUE, "PERSON"),
+                (VALUE, "SECRET"),
+                (fresh, "PERSON"),
+            ]
+            with writer._db:
+                writer._db.execute("DELETE FROM signatures WHERE kind='PERSON'")
+            assert [(e.text, e.entity_type) for e in reader.detect(text)] == [(VALUE, "SECRET")]
+
+
+def test_index_refreshes_if_writer_commits_during_build(tmp_path, monkeypatch):
+    path = str(tmp_path / "test.db")
+    fresh = "Unrelated Long Synthetic Name"
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            original = reader._load_index
+            calls = 0
+
+            def concurrent_commit():
+                nonlocal calls
+                original()
+                calls += 1
+                if calls == 1:
+                    writer.learn(fresh, [entity(fresh)])
+
+            monkeypatch.setattr(reader, "_load_index", concurrent_commit)
+            assert [e.text for e in reader.detect(fresh)] == [fresh]
+            assert calls == 2
+
+
+def test_index_transition_preserves_matches_when_store_grows_and_shrinks(tmp_path, monkeypatch):
+    monkeypatch.setattr(signatures, "_INDEX_MAX_ROWS", 1)
+    path = str(tmp_path / "test.db")
+    fresh = "Anotherword Testword"
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            text = VALUE + "; " + fresh
+            assert [e.text for e in reader.detect(text)] == [VALUE]
+            assert reader._index is not None
+            writer.learn(fresh, [entity(fresh)])
+            assert [e.text for e in reader.detect(text)] == [VALUE, fresh]
+            assert reader._index is None
+            with writer._db:
+                writer._db.execute(
+                    "DELETE FROM signatures WHERE digest=?",
+                    (hmac.digest(writer._key, VALUE.encode(), "sha256"),),
+                )
+            assert [e.text for e in reader.detect(text)] == [fresh]
+            assert reader._index is not None and not reader._cache
+
+
+def test_index_retry_if_writer_commits_during_scan(tmp_path, monkeypatch):
+    path = str(tmp_path / "test.db")
+    fresh = "Unrelated Long Synthetic Name"
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            original = reader._detect_indexed
+            calls = 0
+
+            def concurrent_commit(text, index):
+                nonlocal calls
+                result = original(text, index)
+                calls += 1
+                if calls == 1:
+                    writer.learn(fresh, [entity(fresh)])
+                return result
+
+            monkeypatch.setattr(reader, "_detect_indexed", concurrent_commit)
+            assert [e.text for e in reader.detect(fresh)] == [fresh]
+            assert calls == 2
+
+
+def test_index_database_failure_does_not_turn_into_a_negative_verdict(tmp_path):
+    path = str(tmp_path / "test.db")
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            assert reader.detect(VALUE)
+            with writer._db:
+                writer._db.execute("DROP TABLE signatures")
+            with pytest.raises(sqlite3.OperationalError):
+                reader.detect(VALUE)
+
+
+def test_oversized_store_does_not_build_partial_index_after_each_commit(tmp_path, monkeypatch):
+    monkeypatch.setattr(signatures, "_INDEX_MAX_ROWS", 1)
+    path = str(tmp_path / "test.db")
+    with SignatureStore(path, KEY) as writer:
+        writer.learn(VALUE, [entity(VALUE)])
+        writer.learn("Anotherword Testword", [entity("Anotherword Testword")])
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            queries = []
+            reader._db.set_trace_callback(queries.append)
+            for value in ("Thirdword Testword", "Fourthword Testword"):
+                writer.learn(value, [entity(value)])
+                assert [e.text for e in reader.detect(value)] == [value]
+                assert reader._index is None
+            assert not any("ORDER BY digest,kind LIMIT" in query for query in queries)

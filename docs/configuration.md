@@ -271,6 +271,44 @@ rule that can never fire would be silently unenforceable. Fix it by removing the
 type or enabling a detector that produces it (a `label_mapping` value, a Presidio
 entity, or a `custom_patterns` entity type).
 
+## Local persistent restoration
+
+For a trusted single-user local deployment, `session_restore` makes reversible
+placeholders stable across requests and proxy restarts. Direct and Router may
+share the same SQLite file and key. The learner and detection caches are
+unchanged. Enable only on a loopback listener, never behind a remote-access
+relay or shared service.
+
+```yaml
+server:
+  host: 127.0.0.1
+pii:
+  session_restore:
+    enabled: true
+    database: /state/restore.db
+    key_file: /key/signatures.key
+    ttl_seconds: 604800
+```
+
+For a loopback deployment, Compose or the environment can set
+`PRIVAITE_SESSION_RESTORE=true`, `PRIVAITE_SESSION_RESTORE_DATABASE` and
+`PRIVAITE_SESSION_RESTORE_KEY_FILE` instead of the YAML section.
+
+The key must contain at least 32 random bytes. It may be the existing Adaptive
+key (independent derived keys are used); the database must be separate from
+Adaptive's read-only signature index. A successful scrub commits encrypted
+mappings before forwarding. Only exact restoration of numbered placeholders
+is supported; `fake_replacement` is rejected at startup with this mode. Mask
+and redact never enter the store. Repeat issuance refreshes a mapping's expiry;
+unrelated requests do not. Expired rows are excluded immediately and removed
+periodically (every minute). Each scope has a 4 MiB encrypted payload limit;
+capacity and storage failures block the request. A bounded in-memory cache
+checks database revisions before reuse. The optional local `X-Privaite-Session`
+header (64 random lowercase hexadecimal characters) separates histories and
+is never forwarded upstream. By default all local requests share one history
+for the same anonymization policy. An embedding response contains no reversible
+text; token-count dry runs do not update the store.
+
 ## Detection cache (agent sessions)
 
 ### Repeated ONNX windows within one request
@@ -343,7 +381,7 @@ What it stores and what it never stores:
   score, detector source) for each hash, including the spans an
   [`allow_list`](#allowing-known-non-pii-values) entry let through.
 - Never stored: the text itself, the matched PII values, the anonymized output,
-  or any placeholder mapping. Placeholder numbering stays per-request.
+  or any placeholder mapping. Persistent restoration, when enabled, has its own separate store.
 
 The `block_entities` gate and the anonymizer run on every request, cached or
 not, so a cached detection still blocks and still fails closed. A change to any
@@ -420,8 +458,11 @@ The configured structured entity filters and thresholds still apply.
 **Foreground:** exact case-sensitive signatures match maximal words or phrases
 of up to four words and 128 characters. The SQLite store holds HMAC digests,
 entity types and candidate shape metadata, never source values. The signature
-LRU budget is 100 MiB by default (`cache_bytes`), not an RSS limit. External
-commits invalidate the merged verdict; raw rule spans stay cacheable.
+cache budget is 100 MiB by default (`cache_bytes`), not an RSS limit. Small
+stores (at most 8,192 signature rows, including all types) use a complete
+in-memory index of HMAC digests and types within that budget; larger stores or
+smaller budgets use the bounded SQLite/LRU lookup. External commits invalidate
+the index and merged verdict; raw rule spans stay cacheable.
 Detection, signature lookup and anonymization failures block forwarding.
 
 **Learning:** each proxy durably enqueues text and effective span metadata

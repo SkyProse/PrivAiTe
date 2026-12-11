@@ -59,7 +59,13 @@ selected structured recognizers for email, IP, IBAN, checksum-valid cards and
 explicitly international phones. It skips NLP artifacts and context
 enhancement. Configured structured filters and thresholds still apply. One
 external MiniLM learner consumes encrypted jobs and enriches the shared
-signature database. Proxies do not run inference. Unknown PII, including
+signature database. New model detections of `PERSON`, `ORGANIZATION` and
+`DEMOGRAPHIC` need a score of at least 0.8 to become shared signatures.
+Adaptive Fast excludes `DATE_TIME` before merging detections, even if a date
+matches an old signature. Run the shared learner with
+`PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast` to skip new `DATE_TIME` signatures.
+A date also classified as a credential is still protected by that detection.
+Proxies do not run inference. Unknown PII, including
 unrecognized secrets or names, may pass before learning; not every value can
 be learned. See [configuration](configuration.md#adaptive-fast-production-profile).
 

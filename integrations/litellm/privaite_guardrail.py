@@ -251,13 +251,22 @@ async def _restore_arguments(engine: Any, arguments: str, mapping: Any) -> str:
     the string is not JSON, the previous behaviour is kept byte for byte."""
     plain = await engine.process_response(arguments, mapping)
     if plain == arguments:
-        return arguments
+        if "\\" not in arguments:
+            return arguments
+        if "\\u" not in arguments and not engine.config.deanonymization.fuzzy_matching:
+            if all(
+                fake.startswith("<")
+                and fake.endswith(">")
+                and fake[1:-1].replace("_", "").isalnum()
+                for fake in mapping.get_all_fakes()
+            ):
+                return arguments
     try:
         parsed = json.loads(arguments)
     except ValueError:
-        # Not JSON: the plain string restore is all there is.
         return plain
-    return json.dumps(await _restore_json_tree(engine, parsed, mapping), ensure_ascii=False)
+    restored = await _restore_json_tree(engine, parsed, mapping)
+    return arguments if restored == parsed else json.dumps(restored, ensure_ascii=False)
 
 
 # The presets this guardrail offers; an unknown value falls back to "onnx".

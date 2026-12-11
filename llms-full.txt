@@ -132,7 +132,7 @@ Macro average over the 3 corpora of [privaite-bench](https://github.com/crp4222/
 
 ## Threat model
 
-PrivAiTe does **local pseudonymization**, not anonymization: the real-to-placeholder mapping lives in memory for the duration of a request. It protects against the provider storing, training on or logging your raw values: for everything the detector catches, the provider receives placeholders, in message text, tool-call arguments and multimodal text. It does not protect against:
+PrivAiTe does **local pseudonymization**, not anonymization: by default the real-to-placeholder mapping lives in memory for the duration of a request. The opt-in loopback-only persistent restoration store retains encrypted reversible mappings for up to seven days since issuance. It protects against the provider storing, training on or logging your raw values: for everything the detector catches, the provider receives placeholders, in message text, tool-call arguments and multimodal text. It does not protect against:
 
 - **Missed detections.** Detection is statistical; a value it does not recognize reaches the provider (see the [benchmark](https://github.com/crp4222/PrivAiTe#benchmark)).
 - **Unrecognized secret formats:** unknown field names, encoded or split values, bare values without their field context.
@@ -334,7 +334,13 @@ selected structured recognizers for email, IP, IBAN, checksum-valid cards and
 explicitly international phones. It skips NLP artifacts and context
 enhancement. Configured structured filters and thresholds still apply. One
 external MiniLM learner consumes encrypted jobs and enriches the shared
-signature database. Proxies do not run inference. Unknown PII, including
+signature database. New model detections of `PERSON`, `ORGANIZATION` and
+`DEMOGRAPHIC` need a score of at least 0.8 to become shared signatures.
+Adaptive Fast excludes `DATE_TIME` before merging detections, even if a date
+matches an old signature. Run the shared learner with
+`PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast` to skip new `DATE_TIME` signatures.
+A date also classified as a credential is still protected by that detection.
+Proxies do not run inference. Unknown PII, including
 unrecognized secrets or names, may pass before learning; not every value can
 be learned. See [configuration](configuration.md#adaptive-fast-production-profile).
 
@@ -931,6 +937,44 @@ rule that can never fire would be silently unenforceable. Fix it by removing the
 type or enabling a detector that produces it (a `label_mapping` value, a Presidio
 entity, or a `custom_patterns` entity type).
 
+## Local persistent restoration
+
+For a trusted single-user local deployment, `session_restore` makes reversible
+placeholders stable across requests and proxy restarts. Direct and Router may
+share the same SQLite file and key. The learner and detection caches are
+unchanged. Enable only on a loopback listener, never behind a remote-access
+relay or shared service.
+
+```yaml
+server:
+  host: 127.0.0.1
+pii:
+  session_restore:
+    enabled: true
+    database: /state/restore.db
+    key_file: /key/signatures.key
+    ttl_seconds: 604800
+```
+
+For a loopback deployment, Compose or the environment can set
+`PRIVAITE_SESSION_RESTORE=true`, `PRIVAITE_SESSION_RESTORE_DATABASE` and
+`PRIVAITE_SESSION_RESTORE_KEY_FILE` instead of the YAML section.
+
+The key must contain at least 32 random bytes. It may be the existing Adaptive
+key (independent derived keys are used); the database must be separate from
+Adaptive's read-only signature index. A successful scrub commits encrypted
+mappings before forwarding. Only exact restoration of numbered placeholders
+is supported; `fake_replacement` is rejected at startup with this mode. Mask
+and redact never enter the store. Repeat issuance refreshes a mapping's expiry;
+unrelated requests do not. Expired rows are excluded immediately and removed
+periodically (every minute). Each scope has a 4 MiB encrypted payload limit;
+capacity and storage failures block the request. A bounded in-memory cache
+checks database revisions before reuse. The optional local `X-Privaite-Session`
+header (64 random lowercase hexadecimal characters) separates histories and
+is never forwarded upstream. By default all local requests share one history
+for the same anonymization policy. An embedding response contains no reversible
+text; token-count dry runs do not update the store.
+
 ## Detection cache (agent sessions)
 
 ### Repeated ONNX windows within one request
@@ -1003,7 +1047,7 @@ What it stores and what it never stores:
   score, detector source) for each hash, including the spans an
   [`allow_list`](#allowing-known-non-pii-values) entry let through.
 - Never stored: the text itself, the matched PII values, the anonymized output,
-  or any placeholder mapping. Placeholder numbering stays per-request.
+  or any placeholder mapping. Persistent restoration, when enabled, has its own separate store.
 
 The `block_entities` gate and the anonymizer run on every request, cached or
 not, so a cached detection still blocks and still fails closed. A change to any
@@ -1080,8 +1124,11 @@ The configured structured entity filters and thresholds still apply.
 **Foreground:** exact case-sensitive signatures match maximal words or phrases
 of up to four words and 128 characters. The SQLite store holds HMAC digests,
 entity types and candidate shape metadata, never source values. The signature
-LRU budget is 100 MiB by default (`cache_bytes`), not an RSS limit. External
-commits invalidate the merged verdict; raw rule spans stay cacheable.
+cache budget is 100 MiB by default (`cache_bytes`), not an RSS limit. Small
+stores (at most 8,192 signature rows, including all types) use a complete
+in-memory index of HMAC digests and types within that budget; larger stores or
+smaller budgets use the bounded SQLite/LRU lookup. External commits invalidate
+the index and merged verdict; raw rule spans stay cacheable.
 Detection, signature lookup and anonymization failures block forwarding.
 
 **Learning:** each proxy durably enqueues text and effective span metadata
@@ -1861,7 +1908,7 @@ risks matter. Per-request mapping and policy enforcement are unchanged.
   cannot enforce its behavior or repair a missed detection.
 - **The agent itself, in [gateway mode](gateway.md).** The CLI keeps the real values in its own context and local transcripts; only the traffic to the provider is scrubbed. And the agent's own prompt (the Anthropic `system` field, the Responses `instructions` field) is relayed unscanned, so PII in your `CLAUDE.md` or injected project context reaches the provider.
 
-**If you enable the detection cache** (`pii.detection_cache`, off by default), one nuance is added to the promise above. The reversible mapping is still per-request and still dropped when the request ends. But the cache keeps PII-derived **metadata** in process memory for up to its TTL (default 30 minutes) after a request ends: salted BLAKE2b hashes of recently scanned text fragments, plus the positions, types, scores and detector sources of the PII spans found in them. An expired entry is never served again; it is removed from memory on the first cache write after its expiry, and the whole cache is cleared at shutdown, so only a process that goes completely idle keeps its last (expired, unusable) entries longer, until that next write or shutdown. No text, no PII values, no anonymized output, and nothing on disk. The honest delta: an attacker who can already read process memory (who today sees every in-flight request and its full mapping) additionally gains, for up to the TTL after traffic stops (longer only in the idle-process case above), (a) confirmation that a specific candidate text was recently processed, since the hash salt sits in the same memory, and (b) the positions and types of PII inside documents they obtained elsewhere. They gain no raw values and no ability to reverse placeholders. In multi-user deployments there is also a dedup timing side channel: the cache is shared across auth keys, and a cache hit is observably faster than a miss, so one user can in principle probe whether an exact text was recently sent by another. Leave the cache off if any of this matters for your deployment; enable it for [agent CLI sessions](gateway.md), where it removes the cost of re-scanning the entire resent conversation on every turn.
+**If you enable the detection cache** (`pii.detection_cache`, off by default), one nuance is added to the promise above. The detection cache does not retain reversible mappings (the separate opt-in local restoration store has a different trust model). But the cache keeps PII-derived **metadata** in process memory for up to its TTL (default 30 minutes) after a request ends: salted BLAKE2b hashes of recently scanned text fragments, plus the positions, types, scores and detector sources of the PII spans found in them. An expired entry is never served again; it is removed from memory on the first cache write after its expiry, and the whole cache is cleared at shutdown, so only a process that goes completely idle keeps its last (expired, unusable) entries longer, until that next write or shutdown. No text, no PII values, no anonymized output, and nothing on disk. The honest delta: an attacker who can already read process memory (who today sees every in-flight request and its full mapping) additionally gains, for up to the TTL after traffic stops (longer only in the idle-process case above), (a) confirmation that a specific candidate text was recently processed, since the hash salt sits in the same memory, and (b) the positions and types of PII inside documents they obtained elsewhere. They gain no raw values and no ability to reverse placeholders. In multi-user deployments there is also a dedup timing side channel: the cache is shared across auth keys, and a cache hit is observably faster than a miss, so one user can in principle probe whether an exact text was recently sent by another. Leave the cache off if any of this matters for your deployment; enable it for [agent CLI sessions](gateway.md), where it removes the cost of re-scanning the entire resent conversation on every turn.
 
 Overlapping detection-cache misses for the same text in one event loop also
 share a detector run; the same cross-user timing caveat applies. Waiters receive
@@ -1872,6 +1919,39 @@ retains salted effective-request digests, integer counts and timestamps only.
 It scopes reuse to the forwarded credentials and headers; it does not retain
 credentials or prompt bytes. Hits bypass provider credential revalidation until
 expiry, so leave it disabled when immediate revocation is required.
+
+Optional [gateway stage logs](gateway.md#optional-stage-timing-logs) expose
+per-request timing and counts of reversible aliases and visible numbered
+placeholders. They can reveal that a request or its restoration history
+contained mappings, but do not include aliases, hashes, values, or text.
+
+## Local persistent restoration (opt-in)
+
+`pii.session_restore` changes the retention guarantee: reversible original
+values and their stable aliases are retained locally as authenticated AES-GCM
+ciphertext, with independent HMAC-derived indexing/encryption keys. Decrypted
+records are cached in bounded process memory. Seven days is the maximum TTL
+since last issuance, not since any unrelated request. Expired records are
+never loaded for restoration and are swept every minute while running, or at
+startup after downtime. Secure-delete is not a promise of forensic erasure.
+The database exposes counts, timestamps, encrypted lengths and keyed equality.
+Do not synchronize or back up this database; a holder of the key and database
+can recover historical originals, including any reversibly masked secrets.
+
+This deliberately trusts every client of the loopback-only proxy as one
+operator unless an optional private local session key is provided. Local
+processes can recover known aliases from this shared history. Do not expose the
+listener through tunnels, forwarding proxies, shared hosts or remote-access
+services. It is not tenant isolation. The explicit header is a bearer capability,
+not user authentication. Provider-retained context can now correlate stable
+aliases across requests; aliases are scoped to the local history and anonymization
+policy. Changing that policy creates a new history namespace. Only numbered reversible
+placeholders are persisted, and values detected with irreversible methods in a
+request are removed from that history. A current input literal is not restored
+from history; signed assistant thinking and Responses reasoning summaries are opaque provider
+context and are preserved unchanged. Unknown or modified aliases still cannot be recovered.
+Default configurations retain request-only behavior. pytest inspection and
+count-tokens calls do not write mappings.
 
 ## Adaptive Fast production profile
 
@@ -1894,6 +1974,10 @@ access, and separate unrelated users or organizations. External commits
 invalidate reader verdict caches. Raw rule and secret span caches retain only
 salted hashes and metadata; the signature scanner's bounded scan-local memo
 uses source offsets and exact equality checks against live text.
+Small signature stores may retain a complete in-memory index of the existing
+database HMAC digests and entity types within the configured signature cache
+budget. It contains no additional source values or candidate text, is cleared
+on revision change and shutdown, and is never used when only partially loaded.
 
 The shared queue stores AES-256-GCM authenticated ciphertext, not cleartext,
 with domain-separated keys and random nonces. The key holder can decrypt
@@ -2072,7 +2156,7 @@ sequenceDiagram
 Gateway routes carry the client's own provider credentials: PrivAiTe neither
 injects nor validates any key there (`PRIVAITE_API_KEYS` applies to the
 OpenAI-compatible endpoints only). The mapping between real values and
-placeholders lives in memory for the length of the request, on your machine.
+placeholders normally lives in memory for the length of the request, on your machine. The opt-in [local persistent restoration](configuration.md#local-persistent-restoration) is the exception.
 
 **The gateway routes are unauthenticated, by design. Know what that means.**
 With `gateway.enabled: true`, `POST /v1/messages`, `POST /v1/messages/count_tokens`
@@ -2161,8 +2245,8 @@ on disk.
 
 Set `gateway.stage_timings: true` (default `false`) to emit one INFO record
 under `privaite.gateway.timings` for each gateway POST request. The JSON
-message contains only the fixed route, HTTP status, completion flag and
-monotonic durations in milliseconds:
+message contains the fixed route, HTTP status, completion flag, restoration
+counters, and monotonic durations in milliseconds:
 
 - `scrub_ms`: input scrub and policy decision, including failures;
 - `upstream_ms`: provider request through response headers or transport failure;
@@ -2176,8 +2260,28 @@ Unreached stages are `null`, including upstream on exact count-cache hits.
 received it. An incomplete stream is logged with `complete: false`.
 `status: null` means no response start was observed (an outer error handler
 may still send a 500 response).
-No payload, query, credentials, request ID or entity values are included.
-Timing, route and status metadata can still be correlated with other logs;
+`scrub_aliases` counts distinct reversible aliases in the current scrub map;
+`restore_aliases` counts those available in the response map, including eligible
+local history. A `null` count means the corresponding map was not observed.
+
+`visible_text` contains counts for ordinary message text on the restoration
+path: `known` and `unknown` count upstream numbered-placeholder occurrences
+with and without an exact match in the response map; `remaining` counts
+placeholder-shaped occurrences after restoration. The diagnostic shape is
+`<TYPE_digits>` with a type of 1–100 characters without angle brackets and
+1–64 digits. It does not change matching or replacement. Protected literals
+can be counted as unknown; unknown IDs do not prove model invention or a leak.
+
+Stream `delta` counts join fragments within each text channel. Responses
+snapshots are reported separately as `done` (`output_text.done`), `item_done`
+(`output_item.done`), and `final` (`completed` or `incomplete`);
+non-streaming JSON uses `final`.
+These are alternative views of the same reply, not totals to add. Missing
+views, including an empty `{}` on passthrough, mean not observed, not zero.
+Opaque blocks, reasoning, tool fields, and count-token requests are excluded.
+
+No payload, query, credentials, request ID, alias, hash or entity value is
+included. Timing and count metadata can still be correlated with other logs;
 enable only for diagnostics and apply the operator's log retention policy.
 
 ## Claude Code
@@ -2331,6 +2435,16 @@ on the machine.
   placeholders, so it sometimes invents a plausible stand-in in its prose (a
   name, an env var name). The invention is silent: if a reply states a
   concrete value the model could not have seen, treat it as made up.
+- **Placeholders from a previous request may stay unresolved.** Numbered
+  placeholders belong to the current request unless local persistent restoration
+  is enabled. If the provider retains old context (for example through
+  `previous_response_id` or opaque compaction items), it may return a
+  placeholder that no longer has a corresponding value in the current map.
+  The proxy cannot recover that value from its signature database, which
+  stores keyed digests rather than originals. Numbers can also be reused for
+  different values in a later request, so a recalled placeholder may be
+  ambiguous even when its number exists in the current map. A global lookup
+  by placeholder number would not resolve that ambiguity.
 - **A redacted value is written back as `[SECRET]`.** The shipped configs
   redact `SECRET` for good ([entity overrides](configuration.md#entity-overrides-per-type-methods)):
   the model reads `[SECRET]`, and when it rewrites that text it writes

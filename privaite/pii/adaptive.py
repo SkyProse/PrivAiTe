@@ -18,6 +18,8 @@ from privaite.pii.signatures import SignatureStore
 
 logger = logging.getLogger(__name__)
 
+FAST_EXCLUDED_ENTITY_TYPES = frozenset({"DATE_TIME"})
+
 
 def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int], ...]) -> bool:
     """A prior job covers every current gap if all its covered spans remain."""
@@ -110,6 +112,7 @@ class AdaptiveLearner:
         learning_enabled: Callable[[], bool] = lambda: True,
         detect_model: Callable[[str, str], Awaitable[list[PIIEntity]]] | None = None,
         settings: Callable[[], bytes] | None = None,
+        excluded_types: frozenset[str] = frozenset(),
     ) -> None:
         self.store = store
         self.model = model
@@ -119,6 +122,7 @@ class AdaptiveLearner:
         self._learning_enabled = learning_enabled
         self._detect_model = detect_model
         self._settings = settings
+        self._excluded_types = excluded_types
         self._budget = queue_bytes
         self._disk_queue = disk_queue
         self._wake = asyncio.Event()
@@ -244,6 +248,8 @@ class AdaptiveLearner:
                 return True
             gaps = []
             for entity in entities:
+                if entity.entity_type in self._excluded_types:
+                    continue
                 start = entity.start
                 for left, right in coverage:
                     if right <= start:

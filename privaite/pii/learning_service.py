@@ -10,13 +10,14 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from privaite.config.schema import PresidioDetectorConfig
 from privaite.middleware.limits import RequestSizeLimitMiddleware
-from privaite.pii.adaptive import AdaptiveLearner
+from privaite.pii.adaptive import FAST_EXCLUDED_ENTITY_TYPES, AdaptiveLearner
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.detector_presidio import PresidioDetector
 from privaite.pii.entity import PIIEntity, merge_entities
@@ -27,6 +28,8 @@ from privaite.pii.signatures import SignatureStore
 logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 512 * 1024
 CACHE_BYTES = 100 * 1024 * 1024
+_CONTEXTUAL_SIGNATURE_TYPES = frozenset({"PERSON", "ORGANIZATION", "DEMOGRAPHIC"})
+_CONTEXTUAL_SIGNATURE_MIN_SCORE = 0.8
 
 
 def _private_file(path: Path, data: bytes) -> None:
@@ -68,9 +71,19 @@ def create_learning_app(
     model: PIIDetector,
     queue_bytes: int = DEFAULT_DISK_QUEUE_BYTES,
     backup_dir: Path | None = None,
+    foreground_profile: Literal["standard", "fast"] = "standard",
 ) -> FastAPI:
     """A single-worker service. Use only on a private local transport."""
     _prepare_store(database, key_file)
+
+    async def detect_for_learning(text: str, language: str) -> list[PIIEntity]:
+        entities = await model.detect(text, language)
+        return [
+            entity
+            for entity in entities
+            if entity.entity_type not in _CONTEXTUAL_SIGNATURE_TYPES
+            or entity.score >= _CONTEXTUAL_SIGNATURE_MIN_SCORE
+        ]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -92,7 +105,17 @@ def create_learning_app(
                 await model.shutdown()
                 await rules.shutdown()
                 raise
-            learner = AdaptiveLearner(store, model, (), frozenset(), disk_queue=queue)
+            learner = AdaptiveLearner(
+                store,
+                model,
+                (),
+                frozenset(),
+                disk_queue=queue,
+                detect_model=detect_for_learning,
+                excluded_types=FAST_EXCLUDED_ENTITY_TYPES
+                if foreground_profile == "fast"
+                else frozenset(),
+            )
             app.state.rules = rules
             app.state.learner = learner
             app.state.store = store
@@ -219,7 +242,14 @@ def main() -> None:
     parser.add_argument("--backup-dir", type=Path)
     parser.add_argument("--queue-disk-bytes", type=int, default=DEFAULT_DISK_QUEUE_BYTES)
     parser.add_argument("--port", type=int, default=8410)
+    parser.add_argument(
+        "--foreground-profile",
+        choices=("standard", "fast"),
+        default=os.environ.get("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE", "standard"),
+    )
     args = parser.parse_args()
+    if args.foreground_profile not in ("standard", "fast"):
+        parser.error("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE must be standard or fast")
     model = MiniLMDetector(
         MiniLMDetectorConfig(
             backend="onnx_int8", onnx_intra_op_num_threads=2, onnx_allow_spinning=False
@@ -231,6 +261,7 @@ def main() -> None:
         model=model,
         backup_dir=args.backup_dir,
         queue_bytes=args.queue_disk_bytes,
+        foreground_profile=args.foreground_profile,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 

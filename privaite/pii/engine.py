@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from privaite.config.schema import PIIConfig
-from privaite.pii.adaptive import AdaptiveLearner, AdaptiveQueueProducer
+from privaite.pii.adaptive import FAST_EXCLUDED_ENTITY_TYPES, AdaptiveLearner, AdaptiveQueueProducer
 from privaite.pii.allow_list import ALWAYS_PROTECTED, apply_allow_list, compile_rules
 from privaite.pii.anonymizer import Anonymizer
 from privaite.pii.cache import (
@@ -23,7 +23,7 @@ from privaite.pii.cache import (
 from privaite.pii.deanonymizer import DeAnonymizer
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity, merge_entities
-from privaite.pii.mapping import PIIMapping
+from privaite.pii.mapping import PIIMapping, new_request_mapping
 from privaite.pii.signatures import SignatureStore
 from privaite.pii.window_cache import inference_request
 
@@ -382,6 +382,11 @@ class PIIEngine:
                                 self._detect_pre_scan_model if self._adaptive_pre_scan else None
                             ),
                             settings=lambda: self._detector_fingerprint(include_revision=False),
+                            excluded_types=(
+                                FAST_EXCLUDED_ENTITY_TYPES
+                                if self._adaptive_foreground_profile == "fast"
+                                else frozenset()
+                            ),
                         )
                 except BaseException:
                     self._signatures.close()
@@ -525,7 +530,7 @@ class PIIEngine:
     async def _process_request(
         self, messages: list[dict[str, Any]], other_fields: Any = None
     ) -> tuple[list[dict[str, Any]], PIIMapping]:
-        mapping = PIIMapping()
+        mapping = new_request_mapping()
         # Before any placeholder is issued: a literal "<PERSON_1>" in a later
         # message, a passthrough system message or a tool definition must keep
         # that number to itself (see Anonymizer._shield_literals).
@@ -1341,6 +1346,12 @@ class PIIEngine:
                     signatures = self._scan_signatures(text)
                 assert signatures is not None
                 all_entities.extend(signatures[1])
+            if self._adaptive_foreground_profile == "fast":
+                all_entities = [
+                    entity
+                    for entity in all_entities
+                    if entity.entity_type not in FAST_EXCLUDED_ENTITY_TYPES
+                ]
             merged = merge_entities(
                 all_entities,
                 strategy=self.config.merge_strategy,

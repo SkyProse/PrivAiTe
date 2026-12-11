@@ -5,6 +5,8 @@ import json
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from privaite.gateway.restore import restore_tree
+from privaite.pii.mapping import PIIMapping
 from tests.test_gateway.conftest import FakeDetector, make_gateway_app
 
 
@@ -897,3 +899,107 @@ async def test_responses_placeholder_literal_in_instructions_is_never_issued(gat
     assert sent["instructions"] == "Templates use <PERSON_1>."
     assert sent["input"] == "Contact <PERSON_2>"
     assert resp.json()["output"][0]["content"][0]["text"] == "<PERSON_1> is Marie Dupont."
+
+
+@pytest.mark.asyncio
+async def test_responses_arguments_restore_json_escaped_placeholder(gateway_app):
+    app, upstream = gateway_app
+    upstream.set_json(
+        {
+            "output": [
+                {"type": "function_call", "arguments": r'{"who":"\u003cPERSON_1\u003e"}'},
+                {"type": "function_call", "arguments": r'{"who":"\u003cPERSON_29\u003e"}'},
+            ]
+        }
+    )
+    async with _client(app) as client:
+        resp = await client.post("/v1/responses", json=_RESPONSES_REQUEST)
+    assert resp.status_code == 200
+    output = resp.json()["output"]
+    assert json.loads(output[0]["arguments"]) == {"who": "Marie Dupont"}
+    assert output[1]["arguments"] == r'{"who":"\u003cPERSON_29\u003e"}'
+
+
+@pytest.mark.asyncio
+async def test_responses_streaming_isolates_text_content_parts(gateway_app):
+    app, upstream = gateway_app
+    event = "response.output_text.delta"
+    done = "response.output_text.done"
+    identity = {"item_id": "msg_1", "output_index": 2}
+    upstream.set_sse(
+        [
+            (event, {"type": event, **identity, "content_index": 0, "delta": "<PERS"}),
+            (event, {"type": event, **identity, "content_index": 1, "delta": "other <PERS"}),
+            (event, {"type": event, **identity, "content_index": 0, "delta": "ON_1>"}),
+            (done, {"type": done, **identity, "content_index": 0, "text": "<PERSON_1>"}),
+            (done, {"type": done, **identity, "content_index": 1, "text": "other <PERS"}),
+            ("response.completed", {"type": "response.completed"}),
+        ]
+    )
+    async with _client(app) as client:
+        resp = await client.post("/v1/responses", json=_RESPONSES_REQUEST)
+    assert resp.status_code == 200
+    events = _parse_stream(resp.text)
+    parts = {0: "", 1: ""}
+    for item in events:
+        if item["type"] == event:
+            assert item["item_id"] == "msg_1"
+            assert item["output_index"] == 2
+            parts[item["content_index"]] += item["delta"]
+    assert parts == {0: "Marie Dupont", 1: "other <PERS"}
+
+
+@pytest.mark.asyncio
+async def test_responses_does_not_restore_previous_context_without_current_mapping(gateway_app):
+    app, upstream = gateway_app
+    upstream.set_json(
+        {
+            "id": "old",
+            "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "<PERSON_1>"}]}
+            ],
+        }
+    )
+    async with _client(app) as client:
+        previous = await client.post("/v1/responses", json=_RESPONSES_REQUEST)
+        assert previous.json()["output"][0]["content"][0]["text"] == "Marie Dupont"
+        upstream.set_json(
+            {
+                "id": "new",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": r"\<PERSON_1>"}],
+                    }
+                ],
+            }
+        )
+        current = await client.post(
+            "/v1/responses",
+            json={"model": "gpt-test", "previous_response_id": "old", "input": "Continue."},
+        )
+    assert current.status_code == 200
+    assert current.json()["output"][0]["content"][0]["text"] == r"\<PERSON_1>"
+
+
+@pytest.mark.asyncio
+async def test_responses_arguments_preserve_escaped_code_without_matches(gateway_app):
+    app, upstream = gateway_app
+    raw = json.dumps({"values": ['Write "sample"\nC:\\fixture\\test.txt'] * 100})
+    upstream.set_json({"output": [{"type": "function_call", "arguments": raw}]})
+    async with _client(app) as client:
+        resp = await client.post("/v1/responses", json=_RESPONSES_REQUEST)
+    assert resp.status_code == 200
+    assert resp.json()["output"][0]["arguments"] == raw
+
+
+@pytest.mark.parametrize(
+    "fake", ['fixture"label', r"fixture\path", "fixture\nlabel", "fixture/label"]
+)
+def test_complete_arguments_restore_fake_replacements_requiring_json_escapes(gateway_app, fake):
+    app, _ = gateway_app
+    mapping = PIIMapping()
+    mapping.add("Synthetic Original", fake, "LOCATION")
+    arguments = json.dumps({"value": fake}).replace("/", r"\/")
+    restored = restore_tree(app.state.pii_engine, {"arguments": arguments}, mapping, frozenset())
+    assert json.loads(restored["arguments"]) == {"value": "Synthetic Original"}

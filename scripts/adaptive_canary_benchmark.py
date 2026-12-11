@@ -156,6 +156,8 @@ async def start_learner(stack: AsyncExitStack, root: Path, key: Path) -> None:
         str(key),
         "--port",
         "19082",
+        "--foreground-profile",
+        "fast",
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
     )
@@ -199,6 +201,11 @@ async def main() -> None:
                         "preset": "minilm",
                         "on_error": "block",
                         "detection_cache": {"enabled": True},
+                        "session_restore": {
+                            "enabled": os.environ.get("CANARY_SESSION_RESTORE") == "1",
+                            "database": str(root / "restore.db"),
+                            "key_file": str(key),
+                        },
                         "detectors": {
                             "presidio": {"nlp_engine": "blank", "languages": ["en"]},
                         },
@@ -285,6 +292,7 @@ async def main() -> None:
                         "pre_scan": False,
                         "external_learner": True,
                         "seed_signatures": seeded,
+                        "session_restore": config.pii.session_restore.enabled,
                         "secret_fixtures_per_leaf": len(secret_fixtures(0)),
                     }
                 ),

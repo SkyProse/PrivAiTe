@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
 from typing import BinaryIO
@@ -41,6 +42,13 @@ def serve(config_path: str | None, host: str | None, port: int | None, reload: b
     config = load_config(config_path)
 
     run_host = host or config.server.host
+    if config.pii.session_restore.enabled:
+        try:
+            local = ipaddress.ip_address(run_host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise click.ClickException("Session restore requires a loopback host")
     run_port = port or config.server.port
 
     click.echo(f"Starting PrivAiTe on {run_host}:{run_port}")
@@ -56,6 +64,7 @@ def serve(config_path: str | None, host: str | None, port: int | None, reload: b
         workers=config.server.workers,
         log_level=config.server.log_level,
         factory=True,
+        proxy_headers=not config.pii.session_restore.enabled,
         reload=reload,
         reload_dirs=["privaite", "config"] if reload else None,
     )

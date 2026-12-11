@@ -407,6 +407,11 @@ async def test_outlet_output_arguments_stay_valid_json_with_special_chars():
         {"type": "function_call", "name": "tour", "arguments": '{"stops": ["<LOCATION_1>", 7]}'},
         # Not JSON: the plain string restore stands, unescaped.
         {"type": "function_call", "name": "plain", "arguments": "to=<LOCATION_1>"},
+        {
+            "type": "function_call",
+            "name": "escaped",
+            "arguments": r'{"to":"\u003cLOCATION_1\u003e"}',
+        },
     ]
     reply = {"messages": [{"role": "assistant", "content": "", "output": output}]}
 
@@ -418,6 +423,7 @@ async def test_outlet_output_arguments_stay_valid_json_with_special_chars():
     assert restored[1]["arguments"] == raw
     assert json.loads(restored[2]["arguments"]) == {"stops": [original, 7]}
     assert restored[3]["arguments"] == f"to={original}"
+    assert json.loads(restored[4]["arguments"]) == {"to": original}
 
 
 @pytest.mark.asyncio

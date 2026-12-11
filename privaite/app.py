@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
@@ -69,7 +70,44 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.pii_tracker = None
         logger.info("PII processing disabled")
 
-    yield
+    restore_store = None
+    cleanup = None
+    if config.pii.session_restore.enabled:
+        from pathlib import Path
+
+        from privaite.pii.session_store import SessionRestoreStore
+
+        restore_config = config.pii.session_restore
+        adaptive = config.pii.adaptive
+        if (
+            adaptive.database
+            and Path(restore_config.database or "").resolve() == Path(adaptive.database).resolve()
+        ):
+            raise ValueError(
+                "Session restore requires a separate database from Adaptive signatures"
+            )
+        restore_store = SessionRestoreStore(restore_config)
+        app.state.session_restore_store = restore_store
+
+        async def _prune_sessions() -> None:
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    await asyncio.to_thread(restore_store.prune)
+                except Exception:
+                    logger.error("Session restore expiration cleanup failed")
+
+        cleanup = asyncio.create_task(_prune_sessions())
+
+    try:
+        yield
+    finally:
+        if cleanup is not None:
+            cleanup.cancel()
+            with suppress(asyncio.CancelledError):
+                await cleanup
+        if restore_store is not None:
+            await asyncio.to_thread(restore_store.close)
 
     gateway_client = getattr(app.state, "gateway_client", None)
     if gateway_client is not None:

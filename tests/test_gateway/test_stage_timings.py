@@ -7,7 +7,9 @@ import logging
 import httpx
 import pytest
 
-from tests.test_gateway.conftest import BoomDetector, make_gateway_app
+from privaite.config.schema import SessionRestoreConfig
+from privaite.pii.session_store import SessionRestoreStore
+from tests.test_gateway.conftest import BoomDetector, FakeDetector, make_gateway_app
 
 BODY = {"model": "test-model", "messages": [{"role": "user", "content": "marie@acme.com"}]}
 PATH = "/v1/messages"
@@ -56,7 +58,12 @@ async def test_json_timing_is_opt_in_and_value_free(records, enabled):
         "restore_ms",
         "first_body_ms",
         "total_ms",
+        "scrub_aliases",
+        "restore_aliases",
+        "visible_text",
     }
+    assert record["scrub_aliases"] == record["restore_aliases"] == 1
+    assert record["visible_text"] == {"final": {"known": 1, "unknown": 0, "remaining": 0}}
     assert "marie@acme.com" not in json.dumps(record)
     assert "synthetic-query" not in json.dumps(record)
 
@@ -78,6 +85,9 @@ async def test_cache_hit_and_scrub_failure_skip_upstream(records):
     assert upstream.request is original_request
     first, hit, failure = records()
     assert first["upstream_ms"] is not None
+    for record in (first, hit, failure):
+        assert record["scrub_aliases"] is None and record["restore_aliases"] is None
+        assert record["visible_text"] == {}
     for record, status in [(hit, 200), (failure, 500)]:
         assert record["status"] == status and record["complete"] is True
         assert record["scrub_ms"] is not None
@@ -190,6 +200,7 @@ async def test_sse_timing_excludes_network_wait_and_tracks_completion(records, m
     assert 0 < record["restore_ms"] < 20
     assert 1500 <= record["first_body_ms"] < record["total_ms"]
     assert record["total_ms"] >= 3500
+    assert record["visible_text"] == {"delta": {"known": 1, "unknown": 0, "remaining": 0}}
     if not broken:
         assert "marie@acme.com" in response.text
         assert "<EMAIL_ADDRESS_1>" not in response.text
@@ -269,3 +280,136 @@ async def test_client_disconnect_is_incomplete(records):
     [record] = records()
     assert record["status"] == 200 and record["complete"] is False
     assert record["first_body_ms"] is not None
+
+
+@pytest.mark.parametrize("terminal", ["response.completed", "response.incomplete"])
+async def test_responses_stream_alias_diagnostics(records, terminal):
+    app, upstream = make_gateway_app(stage_timings=True)
+    known = "<EMAIL_ADDRESS_1>"
+    unknown = "<PERSON_" + "9" * 29 + ">"
+    text = known + " / " + unknown
+    channel = {"item_id": "synthetic-item", "output_index": 0, "content_index": 0}
+    events = []
+    # Split both known and unknown placeholders, including the closing delimiter.
+    for fragment in (known[:7], known[7:], " / ", unknown[:12], unknown[12:-1], ">"):
+        kind = "response.output_text.delta"
+        events.append((kind, {"type": kind, **channel, "delta": fragment}))
+    for kind in ("response.reasoning_text.delta", "response.custom_tool_call_input.delta"):
+        events.append((kind, {"type": kind, **channel, "delta": unknown}))
+    kind = "response.output_text.done"
+    events.append((kind, {"type": kind, **channel, "text": text}))
+    kind = "response.output_item.done"
+    item = {"type": "message", "content": [{"type": "output_text", "text": unknown}]}
+    events.append((kind, {"type": kind, "item": item}))
+    completed = {
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+    }
+    events.append((terminal, {"type": terminal, "response": completed}))
+    upstream.set_sse(events)
+    async with client(app) as c:
+        response = await c.post(
+            "/v1/responses",
+            json={"model": "test", "input": BODY["messages"][0]["content"], "stream": True},
+        )
+    assert response.status_code == 200
+    [record] = records()
+    assert record["scrub_aliases"] == record["restore_aliases"] == 1
+    counts = {"known": 1, "unknown": 1, "remaining": 1}
+    assert record["visible_text"] == {
+        "delta": counts,
+        "done": counts,
+        "item_done": {"known": 0, "unknown": 1, "remaining": 1},
+        "final": counts,
+    }
+    assert unknown not in json.dumps(record)
+    assert known not in json.dumps(record)
+    assert "synthetic-item" not in json.dumps(record)
+    data = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+    assert (
+        "".join(e["delta"] for e in data if e["type"] == "response.output_text.delta")
+        == BODY["messages"][0]["content"] + " / " + unknown
+    )
+
+
+async def test_responses_final_visible_text_excludes_opaque_and_tool_items(records):
+    app, upstream = make_gateway_app(stage_timings=True)
+    known = "<EMAIL_ADDRESS_1>"
+    unknown = "<PERSON_987654321>"
+    upstream.set_json(
+        {
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": unknown}]},
+                {"type": "function_call", "arguments": json.dumps({"value": unknown})},
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": known + " " + unknown}],
+                },
+            ]
+        }
+    )
+    async with client(app) as c:
+        response = await c.post(
+            "/v1/responses", json={"model": "test", "input": BODY["messages"][0]["content"]}
+        )
+    assert response.status_code == 200
+    [record] = records()
+    assert record["visible_text"] == {"final": {"known": 1, "unknown": 1, "remaining": 1}}
+
+
+@pytest.mark.parametrize("pii_enabled,deanonymize", [(False, True), (True, False), (True, True)])
+async def test_passthrough_has_no_visible_alias_observation(records, pii_enabled, deanonymize):
+    app, upstream = make_gateway_app(
+        stage_timings=True, pii_enabled=pii_enabled, deanonymize=deanonymize
+    )
+    upstream.set_json({"content": [{"type": "text", "text": "<PERSON_987654321>"}]})
+    async with client(app) as c:
+        response = await c.post(
+            PATH, json={"model": "test", "messages": [{"role": "user", "content": "Continue."}]}
+        )
+    assert response.status_code == 200
+    [record] = records()
+    assert record["visible_text"] == {}
+    expected = 0 if pii_enabled else None
+    assert record["scrub_aliases"] == record["restore_aliases"] == expected
+
+
+async def test_history_and_protected_literal_alias_diagnostics(records, tmp_path):
+    key = tmp_path / "key"
+    key.write_bytes(bytes(range(32)))
+    store = SessionRestoreStore(
+        SessionRestoreConfig(enabled=True, database=str(tmp_path / "restore.db"), key_file=str(key))
+    )
+    names = {"Fixture First": "PERSON", "Fixture Second": "PERSON"}
+    app, upstream = make_gateway_app(stage_timings=True, detector=FakeDetector(names))
+    app.state.session_restore_store = store
+    try:
+        async with client(app) as c:
+            path = "/v1/responses"
+            response = await c.post(path, json={"model": "test", "input": "Fixture First"})
+            assert response.status_code == 200
+            issued = upstream.sent_json()["input"]
+            upstream.set_json(
+                {
+                    "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": issued}]}
+                    ]
+                }
+            )
+            protected = await c.post(
+                path, json={"model": "test", "input": issued + " Fixture Second"}
+            )
+            history = await c.post(path, json={"model": "test", "input": "Continue."})
+        assert protected.json()["output"][0]["content"][0]["text"] == issued
+        assert history.json()["output"][0]["content"][0]["text"] == "Fixture First"
+        _, literal_record, history_record = records()
+        assert literal_record["scrub_aliases"] == literal_record["restore_aliases"] == 1
+        assert literal_record["visible_text"] == {
+            "final": {"known": 0, "unknown": 1, "remaining": 1}
+        }
+        assert history_record["scrub_aliases"] == 0 and history_record["restore_aliases"] == 2
+        assert history_record["visible_text"] == {
+            "final": {"known": 1, "unknown": 0, "remaining": 0}
+        }
+        assert issued not in json.dumps(records())
+    finally:
+        store.close()

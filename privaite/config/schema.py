@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Annotated, Literal
 
@@ -355,6 +356,13 @@ class DeanonymizationConfig(StrictModel):
     fuzzy_threshold: float = 0.85
 
 
+class SessionRestoreConfig(StrictModel):
+    enabled: bool = False
+    database: str | None = None
+    key_file: str | None = None
+    ttl_seconds: int = Field(default=7 * 86400, ge=1, le=7 * 86400)
+
+
 class DetectionCacheConfig(StrictModel):
     enabled: bool = False
     max_entries: int = Field(default=4096, ge=1)
@@ -439,6 +447,7 @@ class PIIConfig(StrictModel):
     strict: bool = False
     anonymization: AnonymizationConfig = Field(default_factory=AnonymizationConfig)
     deanonymization: DeanonymizationConfig = Field(default_factory=DeanonymizationConfig)
+    session_restore: SessionRestoreConfig = Field(default_factory=SessionRestoreConfig)
     passthrough: PassthroughConfig = Field(default_factory=PassthroughConfig)
     inspect: InspectConfig = Field(default_factory=InspectConfig)
     detection_cache: DetectionCacheConfig = Field(default_factory=DetectionCacheConfig)
@@ -502,6 +511,28 @@ class PIIConfig(StrictModel):
 
     @model_validator(mode="after")
     def _validate_adaptive_config(self) -> PIIConfig:
+        if self.session_restore.enabled and (
+            not self.enabled
+            or not self.deanonymization.enabled
+            or self.deanonymization.fuzzy_matching
+            or self.on_error != "block"
+            or not self.session_restore.database
+            or not self.session_restore.key_file
+        ):
+            raise ValueError(
+                "Session restore requires exact deanonymization, fail-closed PII, "
+                "database and key_file"
+            )
+        if self.session_restore.enabled and (
+            self.anonymization.method == "fake_replacement"
+            or any(
+                override.method == "fake_replacement"
+                for override in self.anonymization.entity_overrides.values()
+            )
+        ):
+            raise ValueError(
+                "Session restore does not support fake_replacement; use numbered placeholders"
+            )
         return self.validate_adaptive()
 
     def validate_adaptive(self) -> PIIConfig:
@@ -598,4 +629,11 @@ class PrivAiTeConfig(StrictModel):
     def validate_adaptive_workers(self) -> PrivAiTeConfig:
         if self.pii.adaptive.enabled and self.server.workers != 1:
             raise ValueError("Adaptive requires exactly one server worker")
+        if self.pii.session_restore.enabled:
+            try:
+                local = ipaddress.ip_address(self.server.host).is_loopback
+            except ValueError:
+                local = False
+            if not local:
+                raise ValueError("Session restore requires a loopback server.host")
         return self

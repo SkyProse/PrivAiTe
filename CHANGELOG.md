@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Opt-in local persistent restoration: encrypted stable mappings shared by
+  proxy routes, bounded cache and per-value expiration up to seven days.
+- Opt-in gateway stage logs count known, unknown and remaining numbered
+  placeholders in visible responses without recording aliases or values.
 - `pii.propagate_names` (off by default): a name a detector found once is
   masked wherever the rest of the request repeats it, the whole name and each
   of its words.
@@ -16,6 +20,13 @@ All notable changes to this project are documented here. The format follows
 - `pii.detectors.presidio.russian_names` (off by default): Russian given
   names, surnames and patronymics in every case form, from pymorphy3's
   dictionary. pymorphy3 and its Russian dictionary are new dependencies.
+
+### Fixed
+- Restore JSON-escaped placeholders in complete tool-call arguments in the
+  gateway and both in-process integrations, preserving the original encoding
+  when no value changes.
+- Keep distinct Responses SSE content parts in separate restore buffers and
+  preserve their indexes on synthetic flush events.
 
 ### Changed
 - Adaptive Fast is the production baseline: mandatory synchronous rules and
@@ -32,6 +43,9 @@ All notable changes to this project are documented here. The format follows
 - Signature lookup enumerates only active shapes and deduplicates exact
   candidates within one scan. Adaptive reuses cached raw rule results across
   signature revisions while recomputing the merged verdict.
+- Small signature databases use a complete budgeted HMAC index instead of
+  batched digest lookups, reloading after external commits without changing
+  signature grammar or the persisted database format.
 - Structured credential patterns use necessary-syntax gates; Adaptive reuses
   raw structured-secret span metadata between detection and propagation.
   Added 21 curated, pinned Gitleaks provider-key patterns with an offline
@@ -39,6 +53,9 @@ All notable changes to this project are documented here. The format follows
 - The Fast foreground bypasses the NLP analyzer, retaining structured
   secrets, contextual names, operator rules, configured dictionaries and
   selected validated regexes.
+- Adaptive Fast skips `DATE_TIME` during foreground scrubbing and signature
+  learning. The standalone learner requires a model score of at least 0.8
+  for new `PERSON`, `ORGANIZATION` and `DEMOGRAPHIC` signatures.
 - Suppress the upstream IBAN validation diagnostic that logged candidate values.
 - `adaptive.external_learner`: multiple proxy producers share a single
   encrypted disk backlog and a read-only signature database. Only the

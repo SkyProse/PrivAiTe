@@ -17,6 +17,7 @@ _MAX_WORDS = 4
 _MAX_CHARS = 128
 _MIN_CHARS = 4
 _BATCH = 128
+_INDEX_MAX_ROWS = 8192
 _SCAN_MEMO_LIMIT = 4096
 
 
@@ -82,6 +83,8 @@ class SignatureStore:
         self._key = hmac.digest(key, b"privaite/signatures/v2", "sha256")
         self._budget = cache_bytes
         self._cache: OrderedDict[bytes, tuple[str, ...]] = OrderedDict()
+        self._index: dict[bytes, tuple[str, ...]] | None = None
+        self._indexed_generation = -1
         self.cache_size = 0
         self._generation = 0
         self._read_only = read_only
@@ -155,6 +158,8 @@ class SignatureStore:
     def _invalidate(self) -> None:
         self._shapes = self._read_shapes()
         self._cache.clear()
+        self._index = None
+        self._indexed_generation = -1
         self.cache_size = 0
         self._generation += 1
 
@@ -226,10 +231,89 @@ class SignatureStore:
                 self._remember(digest, kinds)
         return found
 
+    def _load_index(self) -> None:
+        """Build an all-or-nothing positive index within the existing cache budget.
+
+        It contains only the persisted keyed digests and entity types. Large
+        stores retain the bounded SQLite/LRU path. Never publish a partial index:
+        an absent digest is conclusive only when every row was loaded.
+        """
+        if not self._budget or not self._shapes:
+            return
+        # Decide whether a full index could fit before transferring rows or
+        # allocating Python digest/type objects. COUNT is bounded by the row cap;
+        # each row costs at least 128 bytes in the conservative accounting.
+        row_limit = min(_INDEX_MAX_ROWS, self._budget // 128)
+        if not row_limit:
+            return
+        count = self._db.execute(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM signatures LIMIT ?)", (row_limit + 1,)
+        ).fetchone()[0]
+        if count > row_limit:
+            return
+        index: dict[bytes, tuple[str, ...]] = {}
+        cost = 0
+        cursor = self._db.execute(
+            "SELECT digest,kind FROM signatures ORDER BY digest,kind LIMIT ?",
+            (_INDEX_MAX_ROWS + 1,),
+        )
+        try:
+            for count, (digest, kind) in enumerate(cursor, 1):
+                if count > _INDEX_MAX_ROWS:
+                    return
+                previous = index.get(digest, ())
+                kinds = (*previous, kind)
+                cost += self._cost(kinds) - (self._cost(previous) if previous else 0)
+                if cost > self._budget:
+                    return
+                index[digest] = kinds
+        finally:
+            cursor.close()
+        self._cache.clear()
+        self._index = index
+        self.cache_size = cost
+
+    def _detect_indexed(self, text: str, index: dict[bytes, tuple[str, ...]]) -> list[PIIEntity]:
+        entities = []
+        memo: dict[int, tuple[int, int, tuple[str, ...]]] = {}
+        for start, end in _matching_candidates(text, self._shapes):
+            value = text[start:end]
+            key = hash(value)
+            cached = memo.get(key)
+            if (
+                cached is not None
+                and len(value) == cached[1] - cached[0]
+                and text.startswith(value, cached[0], cached[1])
+            ):
+                kinds = cached[2]
+            else:
+                kinds = index.get(hmac.digest(self._key, value.encode(), "sha256"), ())
+                if len(memo) < _SCAN_MEMO_LIMIT:
+                    memo.setdefault(key, (start, end, kinds))
+            for kind in kinds:
+                entities.append(PIIEntity(kind, value, start, end, 0.9, "signature"))
+        return sorted(entities, key=lambda e: (e.start, e.end, e.entity_type))
+
     def detect(self, text: str) -> list[PIIEntity]:
-        self.revision
-        if not self._shapes:
-            return []
+        while True:
+            generation = self.revision
+            if self._indexed_generation != generation:
+                self._load_index()
+                if self.revision != generation:
+                    continue
+                self._indexed_generation = generation
+            if not self._shapes:
+                entities: list[PIIEntity] = []
+            elif self._index is not None:
+                entities = self._detect_indexed(text, self._index)
+            else:
+                entities = self._detect_batched(text)
+            # An external writer can commit between shape/index reads or while
+            # candidates are scanned. Discard the obsolete verdict and retry.
+            if self.revision == generation:
+                return entities
+
+    def _detect_batched(self, text: str) -> list[PIIEntity]:
         entities: list[PIIEntity] = []
         batch: list[tuple[int, int, int, bytes]] = []
         # A bounded memo exists only for this scan. It stores salted Python
@@ -280,6 +364,8 @@ class SignatureStore:
 
     def close(self) -> None:
         self._cache.clear()
+        self._index = None
+        self._indexed_generation = -1
         self.cache_size = 0
         self._key = b""
         self._db.close()

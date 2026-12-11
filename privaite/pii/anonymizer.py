@@ -139,13 +139,10 @@ class Anonymizer:
 
         # "placeholder" (the default) and any unknown method fall back to a
         # numbered placeholder, numbered through the per-request mapping.
-        return self._numbered_placeholder(entity_type, mapping)
+        return mapping.numbered_placeholder(entity_type, original)
 
     @staticmethod
     def _numbered_placeholder(entity_type: str, mapping: PIIMapping) -> str:
         # Skip every number whose placeholder is already issued or already in
         # the input (see _shield_literals).
-        idx = mapping.next_index(entity_type)
-        while mapping.is_taken(f"<{entity_type}_{idx}>"):
-            idx += 1
-        return f"<{entity_type}_{idx}>"
+        return mapping.numbered_placeholder(entity_type)

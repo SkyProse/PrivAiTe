@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -75,6 +76,12 @@ class PIIMapping:
     def is_taken(self, fake: str) -> bool:
         return fake in self._reserved or fake in self._fake_to_original
 
+    def numbered_placeholder(self, entity_type: str, original: str | None = None) -> str:
+        idx = self.next_index(entity_type)
+        while self.is_taken(f"<{entity_type}_{idx}>"):
+            idx += 1
+        return f"<{entity_type}_{idx}>"
+
     def next_index(self, entity_type: str) -> int:
         return self._type_counters.get(entity_type, 0) + 1
 
@@ -114,9 +121,23 @@ class PIIMapping:
         return bool(self._entity_types)
 
     @property
+    def alias_count(self) -> int:
+        return len(self._fake_to_original)
+
+    @property
     def count(self) -> int:
         return len(self._original_to_fake)
 
     @property
     def is_empty(self) -> bool:
         return len(self._original_to_fake) == 0
+
+
+# Only server-side anonymization scopes set this; dry runs and embedded hosts
+# continue to create ordinary request-local maps.
+request_mapping: ContextVar[PIIMapping | None] = ContextVar("request_mapping", default=None)
+
+
+def new_request_mapping() -> PIIMapping:
+    mapping = request_mapping.get()
+    return mapping if mapping is not None else PIIMapping()

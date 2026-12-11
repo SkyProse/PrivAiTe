@@ -1397,6 +1397,7 @@ async def test_post_call_responses_arguments_stay_valid_json_with_special_chars(
         output=[
             {"type": "function_call", "arguments": '{"to": "<LOCATION_1>"}'},
             {"type": "function_call", "arguments": raw},
+            {"type": "function_call", "arguments": r'{"to":"\u003cLOCATION_1\u003e"}'},
         ],
     )
 
@@ -1405,6 +1406,7 @@ async def test_post_call_responses_arguments_stay_valid_json_with_special_chars(
     assert json.loads(out.output[0]["arguments"]) == {"to": _SPECIALS_ORIGINAL}
     # Nothing to restore in the second one: its exact bytes must survive.
     assert out.output[1]["arguments"] == raw
+    assert json.loads(out.output[2]["arguments"]) == {"to": _SPECIALS_ORIGINAL}
 
 
 @pytest.mark.asyncio

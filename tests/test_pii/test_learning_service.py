@@ -91,6 +91,42 @@ async def test_fast_analysis_and_background_learning_share_signature_store(tmp_p
         assert second.json()["learning"] == "duplicate"
 
 
+@pytest.mark.parametrize("profile", ["fast", "standard"])
+async def test_only_confident_contextual_predictions_become_shared_signatures(tmp_path, profile):
+    text = "Fixture Role Widget Team Duty Quartz Vellum December Credential123"
+    model = Model()
+
+    async def detect(source, language):
+        return [
+            PIIEntity(
+                kind, word, source.index(word), source.index(word) + len(word), score, "model"
+            )
+            for word, kind, score in (
+                ("Fixture", "PERSON", 0.79),
+                ("Widget", "ORGANIZATION", 0.79),
+                ("Duty", "DEMOGRAPHIC", 0.79),
+                ("Quartz", "PERSON", 0.8),
+                ("Vellum", "RECORD_ID", 0.6),
+                ("December", "DATE_TIME", 0.99),
+                ("Credential123", "SECRET", 0.6),
+            )
+        ]
+
+    model.detect = detect
+    app = create_learning_app(
+        tmp_path / "db", tmp_path / "key", model=model, foreground_profile=profile
+    )
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        assert (await client.post("/learn", json={"text": text})).status_code == 202
+        await asyncio.wait_for(app.state.learner.drain(), timeout=5)
+        counts = (await client.post("/check", json={"text": text})).json()["counts"]
+        expected = {"PERSON": 1, "RECORD_ID": 1, "SECRET": 1}
+        if profile == "standard":
+            expected["DATE_TIME"] = 1
+        assert counts == expected
+        assert (await client.get("/stats")).json()["disk_queue_jobs"] == 0
+
+
 async def test_analysis_failure_does_not_echo_or_enqueue(tmp_path, monkeypatch):
     app = create_learning_app(tmp_path / "db", tmp_path / "key", model=Model())
     async with app.router.lifespan_context(app), client_for(app) as client:

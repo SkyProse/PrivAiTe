@@ -18,7 +18,7 @@ import json
 from typing import Any
 
 from privaite.pii.engine import PIIEngine
-from privaite.pii.mapping import PIIMapping
+from privaite.pii.mapping import PIIMapping, new_request_mapping
 from privaite.pii.window_cache import inference_request
 
 # Anthropic rejects modified thinking blocks echoed back on a later turn, so
@@ -119,7 +119,7 @@ async def scrub_anthropic_request(
     `system` is still gated (see gate_document): relayed verbatim, but a
     blocked type found there rejects the request.
     """
-    mapping = PIIMapping()
+    mapping = new_request_mapping()
     # The whole body, relayed parts included: a literal "<PERSON_1>" in
     # `system` (CLAUDE.md), a tool definition or a later tool_result must keep
     # that number to itself (see Anonymizer._shield_literals).
@@ -306,7 +306,7 @@ async def scrub_responses_request(
     agent's own prompt, parity with the Anthropic `system` field) but is still
     gated (see gate_document); opaque and binary items are relayed
     byte-for-byte (see _RESPONSES_OPAQUE_TYPES)."""
-    mapping = PIIMapping()
+    mapping = new_request_mapping()
     # Same reservation as the Anthropic path, `instructions` included.
     mapping.reserve(body)
     new_body = dict(body)

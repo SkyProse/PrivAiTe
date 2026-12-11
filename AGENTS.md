@@ -26,7 +26,13 @@ them as invariants, not suggestions.
    reversible.
 5. **Never log or echo PII.** Errors name entity **types**, never values
    (`PIIBlockedError`, `UnsupportedContentError`). No logger call may emit message
-   content or entity values. The reversible map is per-request, in-memory only.
+   content or entity values. The default reversible map is per-request, in-memory
+   only. The explicit local-only `pii.session_restore` exception stores encrypted
+   reversible correspondences in a separate SQLite database for at most seven
+   days since they were last issued. It is one trusted local operator domain,
+   not a multi-user service. Never enable on a network-facing listener or expose
+   it through another proxy. Never restore an unrelated input literal or persist
+   irreversible values. Keep the expiration and threat model in sync.
    The opt-in detection cache (`privaite/pii/cache.py`) may hold only salted
    hashes and span metadata (offsets, types, scores, sources): never text,
    values, anonymized output, or mapping state. Its privacy delta is documented

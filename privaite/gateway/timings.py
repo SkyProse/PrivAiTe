@@ -7,14 +7,17 @@ import logging
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from privaite.gateway.diagnostics import AliasCounts, observe_text, visible_texts
 from privaite.gateway.protocols import GATEWAY_ROUTE_PATHS
+from privaite.pii.mapping import PIIMapping
 
 logger = logging.getLogger(__name__)
 Stage = Literal["scrub_ms", "upstream_ms", "restore_ms"]
+TextSource = Literal["delta", "done", "item_done", "final"]
 
 
 class StageTimings:
@@ -23,6 +26,25 @@ class StageTimings:
         self.stages: dict[Stage, float | None] = dict.fromkeys(
             ("scrub_ms", "upstream_ms", "restore_ms")
         )
+        self.scrub_aliases: int | None = None
+        self.restore_aliases: int | None = None
+        self.visible_text: dict[TextSource, AliasCounts] = {}
+
+    def alias_counts(self, source: TextSource) -> AliasCounts:
+        return self.visible_text.setdefault(source, {"known": 0, "unknown": 0, "remaining": 0})
+
+    def observe_payload(
+        self,
+        mapping: PIIMapping,
+        incoming: Any,
+        outgoing: Any,
+        protocol: str,
+        source: TextSource = "final",
+    ) -> None:
+        for text in visible_texts(incoming, protocol):
+            observe_text(self.alias_counts(source), mapping, text, "")
+        for text in visible_texts(outgoing, protocol):
+            observe_text(self.alias_counts(source), mapping, "", text)
 
     @contextmanager
     def measure(self, stage: Stage) -> Iterator[None]:
@@ -94,6 +116,9 @@ class GatewayTimingMiddleware:
                         "status": status,
                         "complete": complete,
                         **timing.stages,
+                        "scrub_aliases": timing.scrub_aliases,
+                        "restore_aliases": timing.restore_aliases,
+                        "visible_text": timing.visible_text,
                         "first_body_ms": first_body_ms,
                         "total_ms": total_ms
                         if complete

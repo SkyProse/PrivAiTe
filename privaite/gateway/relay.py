@@ -38,6 +38,7 @@ _NEVER_FORWARD = frozenset(
         "transfer-encoding",
         "connection",
         "accept-encoding",
+        "x-privaite-session",
     }
 )
 
