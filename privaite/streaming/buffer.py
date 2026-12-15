@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import bisect
 import json
 
-from privaite.pii.mapping import PIIMapping
+from privaite.pii.mapping import PLACEHOLDER_LITERAL, PIIMapping, is_placeholder
 
 
 def json_escape(value: str) -> str:
@@ -39,11 +40,19 @@ class StreamingDeAnonymizer:
         self.buffer: str = ""
         self._root = _TrieNode()
         self._max_fake_length = 0
+        # A numbered placeholder is found by its shape and resolved in a dict, its
+        # prefixes by bisect: a trie over every fake of a long shared session cost
+        # far more per stream than the stream itself. Other fakes keep the trie.
+        self._shaped: dict[str, str] = {}
 
         for fake, original in mapping.get_all_fakes().items():
-            self._insert_trie(fake, original)
+            if is_placeholder(fake):
+                self._shaped[fake] = original
+            else:
+                self._insert_trie(fake, original)
             if len(fake) > self._max_fake_length:
                 self._max_fake_length = len(fake)
+        self._sorted = sorted(self._shaped)
 
     def _insert_trie(self, key: str, value: str) -> None:
         node = self._root
@@ -66,9 +75,15 @@ class StreamingDeAnonymizer:
                 last_match_value = node.value
                 last_match_len = i + 1
 
+        match = PLACEHOLDER_LITERAL.match(text)
+        if match and match.end() > last_match_len and match.group(0) in self._shaped:
+            return self._shaped[match.group(0)], match.end()
         return last_match_value, last_match_len
 
     def _has_prefix(self, text: str) -> bool:
+        i = bisect.bisect_left(self._sorted, text)
+        if i < len(self._sorted) and self._sorted[i].startswith(text):
+            return True
         node = self._root
         for char in text:
             if char not in node.children:

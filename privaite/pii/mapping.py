@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 # The shape of an issued numbered placeholder (<PERSON_1>, <EMAIL_ADDRESS_12>).
@@ -10,6 +11,11 @@ from typing import Any
 # type is a free-form name, and a missed literal is a collision while a junk
 # match only reserves a string no placeholder would ever take.
 PLACEHOLDER_LITERAL = re.compile(r"<([^<>]{1,100}?)_(\d+)>")
+
+
+@lru_cache(maxsize=65536)
+def is_placeholder(fake: str) -> bool:
+    return PLACEHOLDER_LITERAL.fullmatch(fake) is not None
 
 
 @dataclass

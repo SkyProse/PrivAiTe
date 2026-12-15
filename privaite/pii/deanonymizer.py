@@ -4,7 +4,7 @@ import re
 from difflib import SequenceMatcher
 
 from privaite.config.schema import DeanonymizationConfig
-from privaite.pii.mapping import PIIMapping
+from privaite.pii.mapping import PLACEHOLDER_LITERAL, PIIMapping, is_placeholder
 
 # An intact-but-unknown placeholder (e.g. the model hallucinated <PERSON_3> when
 # only <PERSON_1> exists). Fuzzy-matching it to a KNOWN placeholder would inject
@@ -41,6 +41,11 @@ class DeAnonymizer:
         fakes = {fake: original for fake, original in mapping.get_all_fakes().items() if fake}
         if not fakes:
             return text
+        if all(map(is_placeholder, fakes)):
+            # Numbered placeholders match by shape and resolve in the dict: a pattern
+            # alternating every fake of a long shared session is far slower to compile
+            # than the text it restores.
+            return PLACEHOLDER_LITERAL.sub(lambda m: fakes.get(m.group(0), m.group(0)), text)
         pattern = re.compile("|".join(re.escape(f) for f in sorted(fakes, key=len, reverse=True)))
         return pattern.sub(lambda m: fakes[m.group(0)], text)
 

@@ -125,3 +125,25 @@ def test_swapped_literal_restores_to_itself_without_chaining():
     out = d.feed("<PERSON_1") + d.feed("0> and <PERSON_9>") + d.flush()
 
     assert out == "<PERSON_9> and Marie Dupont"
+
+
+def test_placeholders_resolve_beside_other_fakes_and_across_chunks():
+    deanon = _make_deanon(
+        ("Ann", "<PERSON_1>", "PERSON"),
+        ("ann@x.io", "<EMAIL_ADDRESS_20>", "EMAIL_ADDRESS"),
+        ("Cy", "Cyrille D", "PERSON"),
+    )
+
+    out = [
+        deanon.feed(part)
+        for part in [
+            "<PERS",
+            "ON_",
+            "1> to <EMAIL_ADDRESS_20",
+            "> and Cyr",
+            "ille D, <PERSON_9",
+            ">",
+        ]
+    ]
+
+    assert "".join(out) + deanon.flush() == "Ann to ann@x.io and Cy, <PERSON_9>"

@@ -170,3 +170,15 @@ def test_deanonymize_exact_ignores_an_empty_fake():
     mapping = PIIMapping()
     mapping.add("x", "", "PERSON")
     assert DeAnonymizer(DeanonymizationConfig()).deanonymize("abc", mapping) == "abc"
+
+
+def test_deanonymize_exact_leaves_unknown_placeholders_and_keeps_other_fakes():
+    deanon = DeAnonymizer(DeanonymizationConfig(enabled=True, fuzzy_matching=False))
+    only_placeholders = PIIMapping()
+    only_placeholders.add("Ann", "<PERSON_1>", "PERSON")
+    mixed = PIIMapping()
+    mixed.add("Ann", "<PERSON_1>", "PERSON")
+    mixed.add("Cy", "Cyrille D", "PERSON")
+
+    assert deanon.deanonymize("<PERSON_1> <PERSON_2>", only_placeholders) == "Ann <PERSON_2>"
+    assert deanon.deanonymize("<PERSON_1> Cyrille D <PERSON_2>", mixed) == "Ann Cy <PERSON_2>"
