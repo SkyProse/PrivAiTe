@@ -31,7 +31,8 @@ _PEM_CUE = re.compile("-----BEGIN ", re.IGNORECASE)
 _SECRET_CACHE_COMPONENT = b"structured-secret-raw-v1"
 _ASSIGNMENT = (
     r"(?<![\w.-])(?:\"" + _FIELD + r"\"|'" + _FIELD + r"'|(?P<name>" + _FIELD + r"))"
-    r"[ \t]*[:=][ \t]*"
+    # ":" and "=", and the hash rocket of PHP and Ruby ('password' => ...).
+    r"[ \t]*(?:=>|[:=](?!>))[ \t]*"
 )
 _OPAQUE_API_ASSIGNMENT = (
     r"(?<![\w.-])(?:\""
@@ -144,23 +145,30 @@ _IDENTIFIER = r"[a-z_][a-z0-9_]*"
 _MEMBER = r"(?:\.|::|->)"
 _CODE_PATH = _IDENTIFIER + r"(?:" + _MEMBER + _IDENTIFIER + r")*"
 _AFTER_EXPRESSION = r"[,;)\]}]*:?" + _VALUE_END
+_SECRET_WORD = r"(?:password|passwd|pwd|pass|secret|token|key)"
+# $DB_PASSWORD (the upper-case name of an environment variable) or $password (a
+# variable named after the secret). "$uperman1" is neither: a password may start
+# with a dollar sign.
+_VARIABLE = r"\$(?:(?-i:[A-Z][A-Z0-9_]*)|[a-z_]*" + _SECRET_WORD + r")"
 _REFERENCE = (
-    r"(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%"
-    r"|<[^\"'`<>\r\n]{1,64}>)"
+    r"(?:" + _VARIABLE + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%"
+    # <your-password>, <admin_password>: a word in angle brackets.
+    r"|<[a-z][a-z0-9_ .-]{0,63}>)"
 )
 # credentials.password, process.env.DB_PASSWORD: a member whose name says it
 # holds the secret. Letters and underscores only, so that a dotted password
 # with digits in it (a literal in a properties file) is still reported.
 _PLAIN = r"[a-z_]+"
 _NAMED_MEMBER = (
-    _PLAIN
-    + r"(?:"
-    + _MEMBER
-    + _PLAIN
-    + r")*"
-    + _MEMBER
-    + r"[a-z_]*(?:password|passwd|pwd|pass|secret|token|key)"
+    r"\$?" + _PLAIN + r"(?:" + _MEMBER + _PLAIN + r")*" + _MEMBER + r"[a-z_]*" + _SECRET_WORD
 )
+# A call or a subscript: getpass.getpass(), os.environ[ before a quoted key,
+# Field(default=None), a call left open at the end of the line. After the
+# bracket only what an argument list is made of may follow, up to a closing
+# bracket or a separator: "Ot(_sQgO!4U" is a password, not a call.
+_CALL = _CODE_PATH + r"[(\[](?:[\w.*&=:+,()\[\]-]*[)\],;:=])?" + _VALUE_END
+# YOUR_API_KEY, your-password-here: documentation, no digit in it.
+_PLACEHOLDER = r"your[_-][a-z_-]+"
 _NOT_CODE = (
     # A template or a command substitution opens: the rest is an expression.
     r"(?!\$\{\{|\{\{|\$\(|#\{)"
@@ -170,14 +178,19 @@ _NOT_CODE = (
     + _AFTER_EXPRESSION
     + r")"
     r"(?!(?:new|await)[ \t]+[a-z_])"
-    r"(?!" + _CODE_PATH + r"[(\[])"
+    # A YAML tag before the value: !vault |, !Ref DbPassword, !secret name.
+    r"(?!![a-z_]+[ \t]+\S)"
+    r"(?!" + _PLACEHOLDER + _AFTER_EXPRESSION + r")"
+    r"(?!" + _CALL + r")"
     r"(?!" + _NAMED_MEMBER + _AFTER_EXPRESSION + r")"
 )
 # password=password, in a call: the variable, not a value. Alone on its line it
 # is the default credential of an .env file and stays reported.
 _NOT_FORWARDED = r"(?!(?P=name)(?:\)|," + _VALUE_END + r"))"
 # A quoted value that is nothing but a reference.
-_NOT_QUOTED_REFERENCE = r"(?!(?:" + _REFERENCE + r"|\$?\{\{[^\"'\r\n]*\}\})[\"'])"
+_NOT_QUOTED_REFERENCE = (
+    r"(?!(?:" + _REFERENCE + r"|" + _PLACEHOLDER + r"|\$?\{\{[^\"'\r\n]*\}\})[\"'])"
+)
 
 # In prose the option is followed by a word, not a value ("use --password to
 # set it"). Only the space-separated form reads that way, and only these words
@@ -275,7 +288,7 @@ class StructuredSecretRecognizer(RegexSpanRecognizer):
             (
                 "uri",
                 r"\b[a-z][a-z0-9+.-]{0,31}://[^\s/:@?#\"'<>]*:"
-                r"(?!(?:\$" + _IDENTIFIER + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%)@)"
+                r"(?!(?:" + _VARIABLE + r"|\$\{" + _CODE_PATH + r"\}|%" + _IDENTIFIER + r"%)@)"
                 r"(?P<value>[^\s/@?#\"'<>]+)@",
             ),
             ("env", _ENV_LINE + _ENV_NAME + r"[\"']?(?P<value>" + _OPAQUE + r")"),
