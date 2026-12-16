@@ -86,6 +86,8 @@ async def test_direct_router_use_one_model_and_shared_durable_queue(tmp_path, mo
             assert direct.restore_document(result, mapping) == text
             result, _ = await asyncio.wait_for(router.scrub_document(text), 1)
             assert value in result
+            for engine in (direct, router):
+                assert await engine._learning_producer.flush()
             assert direct.adaptive_stats()["accepted"] == 1
             assert router.adaptive_stats()["accepted"] == 0
             assert direct.adaptive_stats()["disk_queue_jobs"] == 1
@@ -131,6 +133,7 @@ async def test_different_foreground_coverage_does_not_hide_learner_gap(tmp_path)
         try:
             assert await first.submit_async(value, "en", [covered])
             assert await second.submit_async(value, "en", [])
+            assert await first.flush() and await second.flush()
             assert queue.pending_jobs == 2
             learner = AdaptiveLearner(store, Model(), (), frozenset(), disk_queue=queue)
             try:

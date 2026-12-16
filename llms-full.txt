@@ -1135,8 +1135,11 @@ smaller budgets use the bounded SQLite/LRU lookup. External commits invalidate
 the index and merged verdict; raw rule spans stay cacheable.
 Detection, signature lookup and anonymization failures block forwarding.
 
-**Learning:** each proxy durably enqueues text and effective span metadata
-in `<database>.learning-queue.sqlite3`, after foreground anonymization. Jobs
+**Learning:** each proxy enqueues text and effective span metadata
+in `<database>.learning-queue.sqlite3`, after foreground anonymization. A request
+never waits for the write: a job goes into a bounded in-memory buffer (16 MiB;
+a full buffer drops the job and counts it) and one writer thread commits it in
+batches. A job still in the buffer is lost if the process dies. Jobs
 are AES-256-GCM ciphertext; encryption and deduplication keys are derived
 separately from the private signature key. Transactional deduplication
 includes foreground coverage and shares one capacity budget across proxies.

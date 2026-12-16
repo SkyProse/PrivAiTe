@@ -6,19 +6,35 @@ import asyncio
 import hashlib
 import logging
 import os
-from collections import OrderedDict
+import threading
+import time
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Literal
 
 from privaite.pii.allow_list import AllowRule
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity
-from privaite.pii.learning_queue import DiskLearningQueue, Job
+from privaite.pii.learning_queue import DiskLearningQueue, Job, QueueResult
 from privaite.pii.signatures import SignatureStore
 
 logger = logging.getLogger(__name__)
 
 FAST_EXCLUDED_ENTITY_TYPES = frozenset({"DATE_TIME"})
+BUFFER_BYTES = 16 * 1024 * 1024
+BATCH_JOBS = 64
+
+
+@dataclass(frozen=True)
+class _Pending:
+    text: str
+    language: str
+    coverage: tuple[tuple[int, int], ...]
+    digest: bytes
+    key: tuple[bytes, bytes]
+    remembered: tuple[tuple[int, int], ...]
+    size: int
 
 
 def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int], ...]) -> bool:
@@ -33,13 +49,21 @@ def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int
 
 
 class AdaptiveQueueProducer:
-    """Submit encrypted work to a different process; never load or run a model."""
+    """Submit encrypted work to a different process; never load or run a model.
+
+    A request never waits for the durable write: a job goes into a bounded
+    in-memory buffer and one writer thread commits it in batches. A job still in
+    the buffer is lost if the process dies, which is the same as a job that was
+    never submitted: learning is best effort and never gates a response.
+    """
 
     def __init__(
         self,
         queue: DiskLearningQueue,
         learning_enabled: Callable[[], bool],
         settings: Callable[[], bytes],
+        *,
+        buffer_bytes: int = BUFFER_BYTES,
     ) -> None:
         self.queue = queue
         self._learning_enabled = learning_enabled
@@ -48,6 +72,13 @@ class AdaptiveQueueProducer:
             OrderedDict()
         )
         self.accepted = self.dropped = self.errors = 0
+        self._buffer_limit = buffer_bytes
+        self._buffer: deque[_Pending] = deque()
+        self._buffered = 0
+        self._writing = 0
+        self._closing = False
+        self._cond = threading.Condition()
+        self._writer: threading.Thread | None = None
 
     async def submit_async(
         self, text: str, language: str, effective_spans: Sequence[PIIEntity]
@@ -61,40 +92,98 @@ class AdaptiveQueueProducer:
         # number of offsets per memo entry; big coverage sets use exact hashes.
         remember_spans = len(coverage) <= 64
         key = (self.queue.digest(text, language) if remember_spans else digest, self._settings())
-        previous = self._submitted.get(key)
-        if previous is not None and (not remember_spans or _covers(coverage, previous)):
-            self._submitted.move_to_end(key)
-            return False
-        try:
-            result = await asyncio.to_thread(self.queue.put, text, language, coverage, digest)
-        except Exception:
-            self.errors += 1
-            self.dropped += 1
-            logger.warning("Adaptive learning queue write failed")
-            return False
-        if result == "full":
-            self.dropped += 1
-            return False
-        self._submitted[key] = coverage if remember_spans else ()
-        if len(self._submitted) > 4096:
-            self._submitted.popitem(last=False)
-        if result == "accepted":
-            self.accepted += 1
-            return True
-        return False
+        remembered = coverage if remember_spans else ()
+        size = len(text) + 64 * len(coverage) + 256
+        with self._cond:
+            previous = self._submitted.get(key)
+            if previous is not None and (not remember_spans or _covers(coverage, previous)):
+                self._submitted.move_to_end(key)
+                return False
+            if self._closing or self._buffered + size > self._buffer_limit:
+                self.dropped += 1
+                return False
+            self._submitted[key] = remembered
+            if len(self._submitted) > 4096:
+                self._submitted.popitem(last=False)
+            self._buffer.append(_Pending(text, language, coverage, digest, key, remembered, size))
+            self._buffered += size
+            if self._writer is None:
+                self._writer = threading.Thread(
+                    target=self._write_loop, name="privaite-learning-writer", daemon=True
+                )
+                self._writer.start()
+            self._cond.notify_all()
+        return True
+
+    def _write_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._buffer and not self._closing:
+                    self._cond.wait()
+                if not self._buffer:
+                    return
+                batch = [self._buffer.popleft() for _ in range(min(BATCH_JOBS, len(self._buffer)))]
+                self._writing = len(batch)
+            results: list[QueueResult] | None
+            try:
+                results = self.queue.put_many(
+                    [(job.text, job.language, job.coverage, job.digest) for job in batch]
+                )
+            except Exception:
+                logger.warning("Adaptive learning queue write failed")
+                results = None
+            with self._cond:
+                for index, job in enumerate(batch):
+                    result = results[index] if results is not None else None
+                    if result == "accepted":
+                        self.accepted += 1
+                    elif result != "duplicate":
+                        self.dropped += 1
+                        if result is None:
+                            self.errors += 1
+                        if self._submitted.get(job.key) == job.remembered:
+                            del self._submitted[job.key]
+                    self._buffered -= job.size
+                self._writing = 0
+                self._cond.notify_all()
+
+    def _drain(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._buffer or self._writing:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+        return True
+
+    async def flush(self, timeout: float = 10.0) -> bool:
+        return await asyncio.to_thread(self._drain, timeout)
 
     def stats(self) -> dict[str, int]:
         return {
             "accepted": self.accepted,
             "dropped": self.dropped,
             "errors": self.errors,
+            "buffered_bytes": self._buffered,
             "pending_bytes": self.queue.pending_bytes,
             "disk_queue_jobs": self.queue.pending_jobs,
             "disk_queue_budget": self.queue.max_bytes,
         }
 
     async def close(self) -> None:
-        self._submitted.clear()
+        await self.flush()
+        with self._cond:
+            self._closing = True
+            lost = len(self._buffer)
+            self._buffer.clear()
+            self._buffered = 0
+            self.dropped += lost
+            self._submitted.clear()
+            self._cond.notify_all()
+            writer = self._writer
+        if writer is not None:
+            await asyncio.to_thread(writer.join, 10.0)
         await asyncio.to_thread(self.queue.close)
 
 

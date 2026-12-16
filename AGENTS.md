@@ -72,8 +72,9 @@ Direct and Router use one shared local learner: `adaptive.enabled: true`,
 `pre_scan: false`, `foreground_profile: fast`, `external_learner: true`,
 `learning: true`, `database_read_only: true`. Only the learner loads MiniLM
 and writes signatures; the proxies run mandatory rules, known signatures,
-configured name dictionaries and custom patterns, then durably enqueue
-encrypted jobs. Do not add a second model-owning learner or move inference
+configured name dictionaries and custom patterns, then enqueue encrypted
+jobs through a bounded buffer and one writer thread: a request never waits for the
+queue's disk write or for the learner. Do not add a second model-owning learner or move inference
 onto the synchronous path. Preserve coverage-aware deduplication, transactional
 capacity accounting, restart recovery, and acknowledgement after successful
 learning. Fail closed on foreground detection/signature/anonymization errors.

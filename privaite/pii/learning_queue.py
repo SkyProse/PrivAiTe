@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -171,24 +172,36 @@ class DiskLearningQueue:
     def put(
         self, text: str, language: str, coverage: tuple[tuple[int, int], ...], digest: bytes
     ) -> QueueResult:
-        plain = json.dumps([text, language, coverage], ensure_ascii=False).encode()
-        nonce = os.urandom(12)
-        data = nonce + self._cipher.encrypt(nonce, plain, digest)
-        # Conservative per-record metadata/page overhead, in addition to ciphertext.
-        size = len(data) + 512
+        return self.put_many([(text, language, coverage, digest)])[0]
+
+    def put_many(
+        self, items: Sequence[tuple[str, str, tuple[tuple[int, int], ...], bytes]]
+    ) -> list[QueueResult]:
+        sealed: list[tuple[bytes, bytes, int]] = []
+        for text, language, coverage, digest in items:
+            plain = json.dumps([text, language, coverage], ensure_ascii=False).encode()
+            nonce = os.urandom(12)
+            data = nonce + self._cipher.encrypt(nonce, plain, digest)
+            # Conservative per-record metadata/page overhead, in addition to ciphertext.
+            sealed.append((digest, data, len(data) + 512))
+        results: list[QueueResult] = []
         with self._lock, self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            if self._db.execute("SELECT 1 FROM jobs WHERE digest=?", (digest,)).fetchone():
-                return "duplicate"
-            budget, pending = self._db.execute(
-                "SELECT budget, bytes FROM queue_meta WHERE id=1"
-            ).fetchone()
-            if pending + size > min(self.max_bytes, budget):
-                return "full"
-            self._db.execute(
-                "INSERT INTO jobs(digest,payload,size) VALUES (?,?,?)", (digest, data, size)
-            )
-        return "accepted"
+            for digest, data, size in sealed:
+                if self._db.execute("SELECT 1 FROM jobs WHERE digest=?", (digest,)).fetchone():
+                    results.append("duplicate")
+                    continue
+                budget, pending = self._db.execute(
+                    "SELECT budget, bytes FROM queue_meta WHERE id=1"
+                ).fetchone()
+                if pending + size > min(self.max_bytes, budget):
+                    results.append("full")
+                    continue
+                self._db.execute(
+                    "INSERT INTO jobs(digest,payload,size) VALUES (?,?,?)", (digest, data, size)
+                )
+                results.append("accepted")
+        return results
 
     def get(self) -> Job | None:
         if self._producer_only:
