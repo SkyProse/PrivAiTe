@@ -2286,6 +2286,13 @@ may still send a 500 response).
 `restore_aliases` counts those available in the response map, including eligible
 local history. A `null` count means the corresponding map was not observed.
 
+`scrub_detail` breaks `scrub_ms` down without any text: `texts` and `chars` count
+the strings scrubbed and their total length, `max_chars` is the longest string,
+`slowest_chars` and `slowest_ms` describe the slowest single string, and
+`detect_ms`, `known_ms`, `anonymize_ms` and `submit_ms` are summed per step
+(detection, propagation of known values, anonymization, learning queue). Strings
+scrubbed concurrently can make the sums exceed `scrub_ms`.
+
 `visible_text` contains counts for ordinary message text on the restoration
 path: `known` and `unknown` count upstream numbered-placeholder occurrences
 with and without an exact match in the response map; `remaining` counts

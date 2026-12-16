@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from itertools import accumulate
 from pathlib import Path
+from time import perf_counter
 from typing import Any, NamedTuple
 
 from privaite.config.schema import PIIConfig
@@ -32,6 +33,7 @@ from privaite.pii.deanonymizer import DeAnonymizer
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity, merge_entities
 from privaite.pii.mapping import PIIMapping, new_request_mapping
+from privaite.pii.probe import probe_step, scrub_probe
 from privaite.pii.signatures import SignatureStore
 from privaite.pii.window_cache import inference_request
 
@@ -634,8 +636,14 @@ class PIIEngine:
     async def _anonymize_text(self, text: Any, mapping: PIIMapping, language: str) -> Any:
         if not text or not isinstance(text, str):
             return text
+        probe = scrub_probe.get()
+        started = 0.0
+        if probe is not None:
+            started = perf_counter()
+            probe.text(len(text))
         try:
-            report = await self._detect_all_detailed(text, language)
+            with probe_step(probe, "detect_ms"):
+                report = await self._detect_all_detailed(text, language)
             if not report.complete:
                 raise PIIProcessingError()
             entities = report.entities
@@ -646,7 +654,8 @@ class PIIEngine:
                 )
                 self._pre_scan_learned += inserted
                 self._pre_scan_unsearchable += unsupported
-            entities = self._with_known_values(text, entities, mapping)
+            with probe_step(probe, "known_ms"):
+                entities = self._with_known_values(text, entities, mapping)
             # Hard policy gate: if any detected type is blocked, reject the whole
             # request before anonymizing (nothing is forwarded). This single choke
             # point covers message content, multimodal text, and tool-call arguments.
@@ -654,11 +663,15 @@ class PIIEngine:
                 hit = {e.entity_type for e in entities if e.entity_type in self._blocked}
                 if hit:
                     raise PIIBlockedError(hit)
-            masked = self.anonymizer.anonymize(text, entities, mapping)
+            with probe_step(probe, "anonymize_ms"):
+                masked = self.anonymizer.anonymize(text, entities, mapping)
             if not self._adaptive_pre_scan and not learning_suppressed.get():
                 submitter = self._learning_producer or self._learner
                 if submitter is not None:
-                    await submitter.submit_async(text, language, entities)
+                    with probe_step(probe, "submit_ms"):
+                        await submitter.submit_async(text, language, entities)
+            if probe is not None:
+                probe.finish_text(len(text), (perf_counter() - started) * 1000)
             return masked
         except (PIIBlockedError, PIIProcessingError):
             raise

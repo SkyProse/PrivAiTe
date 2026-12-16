@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from privaite.gateway.diagnostics import AliasCounts, observe_text, visible_texts
 from privaite.gateway.protocols import GATEWAY_ROUTE_PATHS
 from privaite.pii.mapping import PIIMapping
+from privaite.pii.probe import ScrubProbe, scrub_probe
 
 logger = logging.getLogger(__name__)
 Stage = Literal["scrub_ms", "upstream_ms", "restore_ms"]
@@ -29,6 +30,7 @@ class StageTimings:
         self.scrub_aliases: int | None = None
         self.restore_aliases: int | None = None
         self.visible_text: dict[TextSource, AliasCounts] = {}
+        self.scrub = ScrubProbe()
 
     def alias_counts(self, source: TextSource) -> AliasCounts:
         return self.visible_text.setdefault(source, {"known": 0, "unknown": 0, "remaining": 0})
@@ -49,10 +51,24 @@ class StageTimings:
     @contextmanager
     def measure(self, stage: Stage) -> Iterator[None]:
         start = perf_counter()
+        token = scrub_probe.set(self.scrub) if stage == "scrub_ms" else None
         try:
             yield
         finally:
+            if token is not None:
+                scrub_probe.reset(token)
             self.stages[stage] = (self.stages[stage] or 0) + (perf_counter() - start) * 1000
+
+    def scrub_detail(self) -> dict[str, Any]:
+        probe = self.scrub
+        return {
+            "texts": probe.texts,
+            "chars": probe.chars,
+            "max_chars": probe.max_chars,
+            "slowest_chars": probe.slowest_chars,
+            "slowest_ms": round(probe.slowest_ms, 1),
+            **{name: round(value, 1) for name, value in probe.steps.items()},
+        }
 
 
 def measure(timing: StageTimings | None, stage: Stage) -> AbstractContextManager[None]:
@@ -119,6 +135,7 @@ class GatewayTimingMiddleware:
                         "scrub_aliases": timing.scrub_aliases,
                         "restore_aliases": timing.restore_aliases,
                         "visible_text": timing.visible_text,
+                        "scrub_detail": timing.scrub_detail(),
                         "first_body_ms": first_body_ms,
                         "total_ms": total_ms
                         if complete

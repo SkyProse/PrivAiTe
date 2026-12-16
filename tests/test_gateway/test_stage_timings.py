@@ -61,7 +61,26 @@ async def test_json_timing_is_opt_in_and_value_free(records, enabled):
         "scrub_aliases",
         "restore_aliases",
         "visible_text",
+        "scrub_detail",
     }
+    detail = record["scrub_detail"]
+    assert set(detail) == {
+        "texts",
+        "chars",
+        "max_chars",
+        "slowest_chars",
+        "slowest_ms",
+        "detect_ms",
+        "known_ms",
+        "anonymize_ms",
+        "submit_ms",
+    }
+    assert detail["texts"] == 1
+    assert (
+        detail["chars"] == detail["max_chars"] == detail["slowest_chars"] == len("marie@acme.com")
+    )
+    assert 0 <= detail["detect_ms"] <= record["scrub_ms"]
+    assert detail["slowest_ms"] <= record["scrub_ms"]
     assert record["scrub_aliases"] == record["restore_aliases"] == 1
     assert record["visible_text"] == {"final": {"known": 1, "unknown": 0, "remaining": 0}}
     assert "marie@acme.com" not in json.dumps(record)
