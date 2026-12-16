@@ -56,8 +56,10 @@ class AdaptiveQueueProducer:
     in-memory buffer and one writer thread commits it in batches. A job still in
     the buffer is lost if the process dies. On shutdown, close() waits up to
         imeout for the buffer to drain, counts what is still unwritten as dropped,
-    then waits up to 	imeout more for the writer. Learning is best effort and
-    never gates a response.
+    then waits up to 	imeout more for the writer. A batch the writer still holds then is
+    reported as unconfirmed, not dropped: its outcome is counted when the write ends, and
+    the writer, not close(), closes the connection. Learning is best effort and never
+    gates a response.
     """
 
     def __init__(
@@ -76,6 +78,7 @@ class AdaptiveQueueProducer:
         )
         self.accepted = self.dropped = self.errors = 0
         self.write_batches = 0
+        self.unconfirmed_at_shutdown = 0
         self.write_ms_max = 0.0
         self.enqueue_delay_ms_max = 0.0
         self._buffer_limit = buffer_bytes
@@ -124,6 +127,12 @@ class AdaptiveQueueProducer:
         return True
 
     def _write_loop(self) -> None:
+        try:
+            self._write_jobs()
+        finally:
+            self.queue.close()
+
+    def _write_jobs(self) -> None:
         while True:
             with self._cond:
                 while not self._buffer and not self._closing:
@@ -182,6 +191,7 @@ class AdaptiveQueueProducer:
             "errors": self.errors,
             "buffered_bytes": self._buffered,
             "write_batches": self.write_batches,
+            "unconfirmed_at_shutdown": self.unconfirmed_at_shutdown,
             "write_ms_max": int(self.write_ms_max),
             "enqueue_delay_ms_max": int(self.enqueue_delay_ms_max),
             "pending_bytes": self.queue.pending_bytes,
@@ -200,14 +210,20 @@ class AdaptiveQueueProducer:
             self._submitted.clear()
             self._cond.notify_all()
             writer = self._writer
-        if writer is not None:
-            await asyncio.to_thread(writer.join, timeout)
-            if writer.is_alive():
-                with self._cond:
-                    self.dropped += self._writing
-        if lost or (writer is not None and writer.is_alive()):
+        if writer is None:
+            await asyncio.to_thread(self.queue.close)
+            if lost:
+                logger.warning("Adaptive learning jobs were not written before shutdown")
+            return
+        # The writer closes the connection when it exits: closing it here would wait
+        # for the lock a stalled write still holds, and the timeout would bound nothing.
+        await asyncio.to_thread(writer.join, timeout)
+        stalled = writer.is_alive()
+        if stalled:
+            with self._cond:
+                self.unconfirmed_at_shutdown = self._writing
+        if lost or stalled:
             logger.warning("Adaptive learning jobs were not written before shutdown")
-        await asyncio.to_thread(self.queue.close)
 
 
 class AdaptiveLearner:

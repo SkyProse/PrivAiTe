@@ -149,7 +149,7 @@ async def test_jobs_survive_a_restart_with_no_consumer_running(tmp_path):
         reopened.close()
 
 
-async def test_close_with_a_stalled_writer_times_out_and_counts_the_loss(tmp_path):
+async def test_close_with_a_stalled_writer_times_out_without_double_counting(tmp_path):
     consumer, producer = make(tmp_path)
     stall = threading.Event()
     real = producer.queue.put_many
@@ -159,12 +159,41 @@ async def test_close_with_a_stalled_writer_times_out_and_counts_the_loss(tmp_pat
             assert await producer.submit_async(f"synthetic stalled {index}", "en", [])
         started = time.perf_counter()
         await producer.close(timeout=0.3)
-        elapsed = time.perf_counter() - started
-        assert elapsed < 3.0
-        assert producer.dropped == 70
+        assert time.perf_counter() - started < 3.0
+        held = producer.unconfirmed_at_shutdown
+        assert held >= 1
+        assert producer.dropped + held == 70
         assert producer.accepted == 0
+        dropped = producer.dropped
+        stall.set()
+        producer._writer.join(5)
+        assert not producer._writer.is_alive()
+        assert producer.accepted == held and producer.dropped == dropped
     finally:
         stall.set()
+        consumer.close()
+
+
+async def test_close_does_not_wait_for_the_queue_lock_a_stalled_write_holds(tmp_path):
+    consumer, producer = make(tmp_path)
+    try:
+        producer.queue._lock.acquire()
+        for index in range(5):
+            assert await producer.submit_async(f"synthetic locked {index}", "en", [])
+        await asyncio.sleep(0.2)
+        started = time.perf_counter()
+        await producer.close(timeout=0.3)
+        assert time.perf_counter() - started < 3.0
+        held = producer.unconfirmed_at_shutdown
+        assert held >= 1
+        assert producer.dropped + held == 5
+        dropped = producer.dropped
+        producer.queue._lock.release()
+        producer._writer.join(5)
+        assert not producer._writer.is_alive()
+        assert producer.accepted == held and producer.dropped == dropped
+        assert consumer.pending_jobs == held
+    finally:
         consumer.close()
 
 
