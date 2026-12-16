@@ -469,7 +469,12 @@ Detection, signature lookup and anonymization failures block forwarding.
 in `<database>.learning-queue.sqlite3`, after foreground anonymization. A request
 never waits for the write: a job goes into a bounded in-memory buffer (16 MiB;
 a full buffer drops the job and counts it) and one writer thread commits it in
-batches. A job still in the buffer is lost if the process dies. Jobs
+batches. A job still in the buffer is lost if the process dies. On shutdown the
+proxy waits up to 10 s for the buffer to drain, counts any job still unwritten as
+dropped, then waits up to 10 s more for the writer. `/stats` reports`write_batches`,
+`write_ms_max` and `enqueue_delay_ms_max` (the longest wait from submission to the
+committed write): the `submit_ms` of stage timings ends when a job enters the buffer,
+not when it is on disk. Jobs
 are AES-256-GCM ciphertext; encryption and deduplication keys are derived
 separately from the private signature key. Transactional deduplication
 includes foreground coverage and shares one capacity budget across proxies.

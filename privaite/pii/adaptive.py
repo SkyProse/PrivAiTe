@@ -35,6 +35,7 @@ class _Pending:
     key: tuple[bytes, bytes]
     remembered: tuple[tuple[int, int], ...]
     size: int
+    queued_at: float
 
 
 def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int], ...]) -> bool:
@@ -53,8 +54,10 @@ class AdaptiveQueueProducer:
 
     A request never waits for the durable write: a job goes into a bounded
     in-memory buffer and one writer thread commits it in batches. A job still in
-    the buffer is lost if the process dies, which is the same as a job that was
-    never submitted: learning is best effort and never gates a response.
+    the buffer is lost if the process dies. On shutdown, close() waits up to
+        imeout for the buffer to drain, counts what is still unwritten as dropped,
+    then waits up to 	imeout more for the writer. Learning is best effort and
+    never gates a response.
     """
 
     def __init__(
@@ -72,6 +75,9 @@ class AdaptiveQueueProducer:
             OrderedDict()
         )
         self.accepted = self.dropped = self.errors = 0
+        self.write_batches = 0
+        self.write_ms_max = 0.0
+        self.enqueue_delay_ms_max = 0.0
         self._buffer_limit = buffer_bytes
         self._buffer: deque[_Pending] = deque()
         self._buffered = 0
@@ -105,7 +111,9 @@ class AdaptiveQueueProducer:
             self._submitted[key] = remembered
             if len(self._submitted) > 4096:
                 self._submitted.popitem(last=False)
-            self._buffer.append(_Pending(text, language, coverage, digest, key, remembered, size))
+            self._buffer.append(
+                _Pending(text, language, coverage, digest, key, remembered, size, time.monotonic())
+            )
             self._buffered += size
             if self._writer is None:
                 self._writer = threading.Thread(
@@ -125,6 +133,7 @@ class AdaptiveQueueProducer:
                 batch = [self._buffer.popleft() for _ in range(min(BATCH_JOBS, len(self._buffer)))]
                 self._writing = len(batch)
             results: list[QueueResult] | None
+            started = time.monotonic()
             try:
                 results = self.queue.put_many(
                     [(job.text, job.language, job.coverage, job.digest) for job in batch]
@@ -132,7 +141,10 @@ class AdaptiveQueueProducer:
             except Exception:
                 logger.warning("Adaptive learning queue write failed")
                 results = None
+            finished = time.monotonic()
             with self._cond:
+                self.write_batches += 1
+                self.write_ms_max = max(self.write_ms_max, (finished - started) * 1000)
                 for index, job in enumerate(batch):
                     result = results[index] if results is not None else None
                     if result == "accepted":
@@ -144,6 +156,9 @@ class AdaptiveQueueProducer:
                         if self._submitted.get(job.key) == job.remembered:
                             del self._submitted[job.key]
                     self._buffered -= job.size
+                    if result is not None:
+                        delay = (finished - job.queued_at) * 1000
+                        self.enqueue_delay_ms_max = max(self.enqueue_delay_ms_max, delay)
                 self._writing = 0
                 self._cond.notify_all()
 
@@ -166,24 +181,32 @@ class AdaptiveQueueProducer:
             "dropped": self.dropped,
             "errors": self.errors,
             "buffered_bytes": self._buffered,
+            "write_batches": self.write_batches,
+            "write_ms_max": int(self.write_ms_max),
+            "enqueue_delay_ms_max": int(self.enqueue_delay_ms_max),
             "pending_bytes": self.queue.pending_bytes,
             "disk_queue_jobs": self.queue.pending_jobs,
             "disk_queue_budget": self.queue.max_bytes,
         }
 
-    async def close(self) -> None:
-        await self.flush()
+    async def close(self, timeout: float = 10.0) -> None:
+        await self.flush(timeout)
         with self._cond:
             self._closing = True
             lost = len(self._buffer)
+            self._buffered -= sum(job.size for job in self._buffer)
             self._buffer.clear()
-            self._buffered = 0
             self.dropped += lost
             self._submitted.clear()
             self._cond.notify_all()
             writer = self._writer
         if writer is not None:
-            await asyncio.to_thread(writer.join, 10.0)
+            await asyncio.to_thread(writer.join, timeout)
+            if writer.is_alive():
+                with self._cond:
+                    self.dropped += self._writing
+        if lost or (writer is not None and writer.is_alive()):
+            logger.warning("Adaptive learning jobs were not written before shutdown")
         await asyncio.to_thread(self.queue.close)
 
 

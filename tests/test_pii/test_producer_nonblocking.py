@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 
@@ -146,3 +147,42 @@ async def test_jobs_survive_a_restart_with_no_consumer_running(tmp_path):
         assert reopened.pending_jobs == 30
     finally:
         reopened.close()
+
+
+async def test_close_with_a_stalled_writer_times_out_and_counts_the_loss(tmp_path):
+    consumer, producer = make(tmp_path)
+    stall = threading.Event()
+    real = producer.queue.put_many
+    producer.queue.put_many = lambda items: (stall.wait(10), real(items))[1]
+    try:
+        for index in range(70):
+            assert await producer.submit_async(f"synthetic stalled {index}", "en", [])
+        started = time.perf_counter()
+        await producer.close(timeout=0.3)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 3.0
+        assert producer.dropped == 70
+        assert producer.accepted == 0
+    finally:
+        stall.set()
+        consumer.close()
+
+
+async def test_writer_metrics_measure_time_to_durable_write(tmp_path):
+    consumer, producer = make(tmp_path)
+    gate = threading.Event()
+    real = producer.queue.put_many
+    producer.queue.put_many = lambda items: (gate.wait(10), real(items))[1]
+    try:
+        assert await producer.submit_async("synthetic metrics text", "en", [])
+        await asyncio.sleep(0.25)
+        gate.set()
+        assert await producer.flush()
+        stats = producer.stats()
+        assert stats["write_batches"] == 1
+        assert stats["enqueue_delay_ms_max"] >= 200
+        assert stats["write_ms_max"] >= 200
+    finally:
+        gate.set()
+        await producer.close()
+        consumer.close()

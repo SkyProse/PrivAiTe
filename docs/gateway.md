@@ -148,7 +148,9 @@ local history. A `null` count means the corresponding map was not observed.
 the strings scrubbed and their total length, `max_chars` is the longest string,
 `slowest_chars` and `slowest_ms` describe the slowest single string, and
 `detect_ms`, `known_ms`, `anonymize_ms` and `submit_ms` are summed per step
-(detection, propagation of known values, anonymization, learning queue). Strings
+(detection, propagation of known values, anonymization, handing the job to the learning
+queue; with the external learner this ends when the job enters the proxy's in-memory buffer,
+not when it is written to disk). Strings
 scrubbed concurrently can make the sums exceed `scrub_ms`.
 
 `visible_text` contains counts for ordinary message text on the restoration
