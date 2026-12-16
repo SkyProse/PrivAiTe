@@ -4,8 +4,11 @@ import asyncio
 import hashlib
 import json
 import logging
+from bisect import bisect_right
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
+from itertools import accumulate
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -70,6 +73,20 @@ def _name_values(value: str) -> list[str]:
         and w.replace("-", "").replace("'", "").isalpha()
     ]
     return [value, *words] if len(value.split()) > 1 else words
+
+
+def _coverage(entities: Iterable[PIIEntity]) -> Callable[[int, int], bool]:
+    """covers(start, end): does one entity span [start, end)? O(log n) per query:
+    among entities starting at or before `start`, the largest end decides."""
+    spans = sorted((e.start, e.end) for e in entities)
+    starts = [s for s, _ in spans]
+    furthest = list(accumulate((e for _, e in spans), max))
+
+    def covers(start: int, end: int) -> bool:
+        i = bisect_right(starts, start)
+        return i > 0 and furthest[i - 1] >= end
+
+    return covers
 
 
 def _stands_alone(text: str, start: int, end: int) -> bool:
@@ -679,22 +696,23 @@ class PIIEngine:
                 if e.entity_type == "PERSON":
                     for value in _name_values(text[e.start : e.end].strip()):
                         mapping.remember(value, "PERSON")
+        any_covers = _coverage(entities)
         for match in self._secret_rules.analyze(text, ["SECRET"]) if self._secret_rules else ():
             value = text[match.start : match.end]
-            if _token_shaped(value) and any(
-                e.start <= match.start and match.end <= e.end for e in entities
-            ):
+            if _token_shaped(value) and any_covers(match.start, match.end):
                 mapping.remember(value, match.entity_type)
         copies: list[PIIEntity] = []
+        type_covers: dict[str, Callable[[int, int], bool]] = {}
         for value, entity_type in mapping.known_values().items():
+            if entity_type not in type_covers:
+                type_covers[entity_type] = _coverage(
+                    e for e in entities if e.entity_type == entity_type
+                )
+            covers = type_covers[entity_type]
             start = text.find(value)
             while start != -1:
                 end = start + len(value)
-                covered = any(
-                    e.entity_type == entity_type and e.start <= start and end <= e.end
-                    for e in entities
-                )
-                if not covered and _stands_alone(text, start, end):
+                if not covers(start, end) and _stands_alone(text, start, end):
                     copies.append(PIIEntity(entity_type, value, start, end, 1.0, "known"))
                 start = text.find(value, end)
         if not copies:
