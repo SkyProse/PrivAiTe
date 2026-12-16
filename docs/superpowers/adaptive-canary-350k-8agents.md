@@ -14,7 +14,7 @@ one shared authenticated-encrypted disk queue. No synchronous inference.
 | Signature DB | `/state/signatures.db`, read-only proxy connections |
 | Backlog | `/state/signatures.db.learning-queue.sqlite3`, 1 GiB accounting |
 | State volume | `privaite-learning-local-db` |
-| Production image | `localhost/privaite:prod` (b1d43405ff7a after the date policy rollout) |
+| Production image | `localhost/privaite:prod` (26649b8db572, source commit b985c86; rollback `:prev` is a002218a434e, commit 889b23f) |
 
 The deployment repository's `pii-policy.yaml` is authoritative. Both proxies
 use `pre_scan: false`, `foreground_profile: fast`, `external_learner: true`,
