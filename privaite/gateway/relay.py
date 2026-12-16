@@ -21,6 +21,11 @@ logger = logging.getLogger("privaite.gateway.relay")
 # Agent turns can run many minutes: no read timeout, only connection setup and
 # writes are bounded.
 UPSTREAM_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0)
+# Agent turns are often more than httpx's default 5 s apart, which closed the upstream
+# connection between them and paid a new TCP and TLS handshake each time.
+UPSTREAM_LIMITS = httpx.Limits(
+    max_connections=100, max_keepalive_connections=20, keepalive_expiry=60.0
+)
 
 # Never forwarded upstream, even if an operator lists them. httpx derives the
 # connection and payload ones from the request it actually sends. accept-encoding
@@ -57,7 +62,9 @@ _STRIP_RESPONSE_HEADERS = frozenset(
 
 
 def create_gateway_client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT, follow_redirects=False)
+    return httpx.AsyncClient(
+        timeout=UPSTREAM_TIMEOUT, limits=UPSTREAM_LIMITS, follow_redirects=False
+    )
 
 
 def forward_request_headers(

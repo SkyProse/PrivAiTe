@@ -10,6 +10,7 @@ from privaite.config.schema import (
     AnonymizationConfig,
     AuthConfig,
     DeanonymizationConfig,
+    DetectionCacheConfig,
     DetectorsConfig,
     GatewayConfig,
     LoggingConfig,
@@ -95,6 +96,7 @@ def make_gateway_app(
     block_entities: list[str] | None = None,
     count_cache: bool = False,
     stage_timings: bool = False,
+    detection_cache: bool = False,
 ):
     config = PrivAiTeConfig(
         server=ServerConfig(host="127.0.0.1", port=8400),
@@ -106,6 +108,7 @@ def make_gateway_app(
             anonymization=AnonymizationConfig(method="placeholder"),
             deanonymization=DeanonymizationConfig(enabled=deanonymize),
             block_entities=block_entities or [],
+            detection_cache=DetectionCacheConfig(enabled=detection_cache),
         ),
         gateway=GatewayConfig.model_validate(
             {

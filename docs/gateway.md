@@ -153,6 +153,15 @@ queue; with the external learner this ends when the job enters the proxy's in-me
 not when it is written to disk). Strings
 scrubbed concurrently can make the sums exceed `scrub_ms`.
 
+`cache_hits` and `cache_misses` count detection-cache lookups made by the strings of the
+request (a lookup retried after a detector change counts again), `miss_chars` is the total
+length of the strings that missed, and `flight_joins` counts misses that waited for an
+identical in-flight detection instead of running their own. All stay 0 when
+`pii.detection_cache` is off. `scrub_ms` minus the sum of the four steps is an arithmetic residual, not a measured
+quantity: with several strings scrubbed concurrently the steps overlap, so the residual can
+be negative or understate the time spent outside them. It is exact only for a request
+with a single string ("texts": 1).
+
 `visible_text` contains counts for ordinary message text on the restoration
 path: `known` and `unknown` count upstream numbered-placeholder occurrences
 with and without an exact match in the response map; `remaining` counts

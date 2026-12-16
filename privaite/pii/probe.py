@@ -17,6 +17,10 @@ class ScrubProbe:
     steps: dict[str, float] = field(default_factory=lambda: dict.fromkeys(SCRUB_STEPS, 0.0))
     slowest_chars: int = 0
     slowest_ms: float = 0.0
+    cache_hits: int = 0
+    cache_misses: int = 0
+    miss_chars: int = 0
+    flight_joins: int = 0
 
     def text(self, chars: int) -> None:
         self.texts += 1

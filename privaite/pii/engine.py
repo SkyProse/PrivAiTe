@@ -1078,7 +1078,10 @@ class PIIEngine:
             key = cache.key(text, language, fingerprint)
             flight_key = (loop, key)
             cached = cache.get(key)
+            probe = scrub_probe.get()
             if cached is not None:
+                if probe is not None:
+                    probe.cache_hits += 1
                 if self._signatures is not None and fingerprint != self._detector_fingerprint():
                     continue
                 return DetectionReport(
@@ -1092,8 +1095,13 @@ class PIIEngine:
                 if self._signatures is not None
                 else None
             )
+            if probe is not None:
+                probe.cache_misses += 1
+                probe.miss_chars += len(text)
             flight = self._flights.get(flight_key)
             if flight is not None:
+                if probe is not None:
+                    probe.flight_joins += 1
                 end = pre_scan_end.get()
                 if end is not None and not learning_suppressed.get():
                     done, _ = await asyncio.wait({flight}, timeout=max(0, end - loop.time()))

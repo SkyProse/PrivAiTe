@@ -67,6 +67,10 @@ class StageTimings:
             "max_chars": probe.max_chars,
             "slowest_chars": probe.slowest_chars,
             "slowest_ms": round(probe.slowest_ms, 1),
+            "cache_hits": probe.cache_hits,
+            "cache_misses": probe.cache_misses,
+            "miss_chars": probe.miss_chars,
+            "flight_joins": probe.flight_joins,
             **{name: round(value, 1) for name, value in probe.steps.items()},
         }
 

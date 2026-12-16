@@ -70,6 +70,10 @@ async def test_json_timing_is_opt_in_and_value_free(records, enabled):
         "max_chars",
         "slowest_chars",
         "slowest_ms",
+        "cache_hits",
+        "cache_misses",
+        "miss_chars",
+        "flight_joins",
         "detect_ms",
         "known_ms",
         "anonymize_ms",
@@ -81,6 +85,7 @@ async def test_json_timing_is_opt_in_and_value_free(records, enabled):
     )
     assert 0 <= detail["detect_ms"] <= record["scrub_ms"]
     assert detail["slowest_ms"] <= record["scrub_ms"]
+    assert detail["cache_hits"] == 0 and detail["cache_misses"] == 0
     assert record["scrub_aliases"] == record["restore_aliases"] == 1
     assert record["visible_text"] == {"final": {"known": 1, "unknown": 0, "remaining": 0}}
     assert "marie@acme.com" not in json.dumps(record)
@@ -432,3 +437,26 @@ async def test_history_and_protected_literal_alias_diagnostics(records, tmp_path
         assert issued not in json.dumps(records())
     finally:
         store.close()
+
+
+async def test_scrub_detail_counts_cache_hits_and_misses(records):
+    app, upstream = make_gateway_app(stage_timings=True, detection_cache=True)
+    upstream.set_json({"content": [{"type": "text", "text": "ok"}]})
+    async with client(app) as c:
+        assert (await c.post(PATH, json=BODY)).status_code == 200
+        assert (await c.post(PATH, json=BODY)).status_code == 200
+    first, second = (r["scrub_detail"] for r in records())
+    assert first["cache_hits"] == 0 and first["cache_misses"] == 1
+    assert first["miss_chars"] == len("marie@acme.com")
+    assert second["cache_hits"] == 1 and second["cache_misses"] == 0
+    assert second["miss_chars"] == 0
+
+
+async def test_upstream_connections_are_kept_alive_between_agent_turns():
+    from privaite.gateway.relay import create_gateway_client
+
+    upstream = create_gateway_client()
+    try:
+        assert upstream._transport._pool._keepalive_expiry == 60.0
+    finally:
+        await upstream.aclose()
