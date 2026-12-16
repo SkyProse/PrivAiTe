@@ -29,6 +29,7 @@ from privaite.pii.cache import (
     entities_from_spans,
     spans_from_entities,
 )
+from privaite.pii.cooperate import cooperate
 from privaite.pii.deanonymizer import DeAnonymizer
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity, merge_entities
@@ -824,6 +825,7 @@ class PIIEngine:
 
     async def _walk_anonymize(self, value: Any, mapping: PIIMapping, language: str) -> Any:
         if isinstance(value, str):
+            await cooperate()
             return await self._anonymize_text(value, mapping, language)
         # bool is a subclass of int; leave true/false alone.
         if isinstance(value, bool):

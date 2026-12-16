@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import lru_cache
+from types import MappingProxyType
 from typing import Any
 
 # The shape of an issued numbered placeholder (<PERSON_1>, <EMAIL_ADDRESS_12>).
@@ -30,9 +32,15 @@ class PIIMapping:
     # fixture, a template variable, or a planted "?to=<EMAIL_ADDRESS_1>").
     _reserved: set[str] = field(default_factory=set)
     _known: dict[str, str] = field(default_factory=dict)
+    _non_placeholder_fakes: int = 0
+
+    def _count_fake(self, fake: str) -> None:
+        if fake and fake not in self._fake_to_original and not is_placeholder(fake):
+            self._non_placeholder_fakes += 1
 
     def add(self, original: str, fake: str, entity_type: str) -> None:
         self._original_to_fake[original] = fake
+        self._count_fake(fake)
         self._fake_to_original[fake] = original
         self._entity_types[original] = entity_type
         self._type_counters[entity_type] = self._type_counters.get(entity_type, 0) + 1
@@ -54,6 +62,7 @@ class PIIMapping:
         # fresh placeholder and restored to itself. Not a detection: it stays
         # out of the type counts and /stats.
         self._original_to_fake[literal] = fake
+        self._count_fake(fake)
         self._fake_to_original[fake] = literal
 
     def reserve(self, value: Any, _seen: set[int] | None = None) -> None:
@@ -102,6 +111,15 @@ class PIIMapping:
 
     def get_all_fakes(self) -> dict[str, str]:
         return dict(self._fake_to_original)
+
+    def fakes_view(self) -> Mapping[str, str]:
+        """The issued fakes without a copy; read only."""
+        return MappingProxyType(self._fake_to_original)
+
+    @property
+    def all_placeholders(self) -> bool:
+        """True when every issued fake is a numbered placeholder."""
+        return self._non_placeholder_fakes == 0
 
     def get_entity_type(self, original: str) -> str | None:
         return self._entity_types.get(original)

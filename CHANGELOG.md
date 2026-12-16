@@ -27,6 +27,16 @@ All notable changes to this project are documented here. The format follows
   when no value changes.
 - Keep distinct Responses SSE content parts in separate restore buffers and
   preserve their indexes on synthetic flush events.
+- Restoring a placeholder-only mapping no longer copies the whole mapping and
+  tests every fake's shape for each string of each streamed event: the mapping
+  tracks whether every fake is a numbered placeholder and the restore reads it
+  in place. With a long shared session (8,476 fakes) this cost about 0.8 ms per
+  string leaf on the event loop, so one large event could hold the loop for
+  hundreds of milliseconds.
+- Scrubbing a document and restoring a stream hand the event loop back between
+  leaves and events once 5 ms of work have passed, so a request whose texts are
+  all cached no longer delays every other request until its whole walk is done.
+  A single leaf or event that is slow in itself can still exceed that.
 
 ### Changed
 - Adaptive Fast is the production baseline: mandatory synchronous rules and

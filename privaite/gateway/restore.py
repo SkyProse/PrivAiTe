@@ -18,6 +18,7 @@ import httpx
 from privaite.gateway.diagnostics import VisibleStreamObserver, observe_text
 from privaite.gateway.protocols import Channel, EventPlan, ProtocolSpec
 from privaite.gateway.timings import StageTimings, measure
+from privaite.pii.cooperate import cooperate
 from privaite.pii.engine import PIIEngine, PIIProcessingError
 from privaite.pii.mapping import PIIMapping
 from privaite.streaming.buffer import StreamingDeAnonymizer, json_escaped_mapping
@@ -239,6 +240,7 @@ async def restore_sse_stream(
                     for block in blocks:
                         yield block
                     pending = []
+                    await cooperate()
                 continue
             pending.append(line)
         if pending:
