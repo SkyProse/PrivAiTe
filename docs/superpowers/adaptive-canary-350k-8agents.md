@@ -16,6 +16,10 @@ one shared authenticated-encrypted disk queue. No synchronous inference.
 | State volume | `privaite-learning-local-db` |
 | Production image | `localhost/privaite:prod` (26649b8db572, source commit b985c86; rollback `:prev` is a002218a434e, commit 889b23f) |
 
+For the optional one-time legacy signature cleanup, follow the stop, queue-drain,
+backup and recovery procedure in [configuration](../configuration.md#one-time-legacy-signature-cleanup).
+Never reset a live learner or active proxy producers.
+
 The deployment repository's `pii-policy.yaml` is authoritative. Both proxies
 use `pre_scan: false`, `foreground_profile: fast`, `external_learner: true`,
 `database_read_only: true`, and `learning: true`. Contextual and dictionary

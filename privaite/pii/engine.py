@@ -20,6 +20,7 @@ from privaite.pii.allow_list import (
     apply_allow_list,
     compile_rules,
     content_address_spans,
+    in_content_address,
 )
 from privaite.pii.anonymizer import Anonymizer
 from privaite.pii.cache import (
@@ -407,6 +408,8 @@ class PIIEngine:
                                 self._detect_pre_scan_model if self._adaptive_pre_scan else None
                             ),
                             settings=lambda: self._detector_fingerprint(include_revision=False),
+                            exempt_content_addresses=lambda: self.config.exempt_content_addresses,
+                            blocked=frozenset(self._blocked),
                             excluded_types=(
                                 FAST_EXCLUDED_ENTITY_TYPES
                                 if self._adaptive_foreground_profile == "fast"
@@ -1255,6 +1258,9 @@ class PIIEngine:
             ):
                 try:
                     assert self._signatures is not None
+                    addresses = (
+                        content_address_spans(text) if self.config.exempt_content_addresses else ()
+                    )
                     inserted, unsupported = self._signatures.learn_gaps(
                         text,
                         [
@@ -1264,6 +1270,7 @@ class PIIEngine:
                                 rule.allows(e.entity_type, e.text, self._allow_protected)
                                 for rule in self._allow_rules
                             )
+                            and not in_content_address(e, addresses, frozenset(self._blocked))
                         ],
                     )
                     self._pre_scan_learned += inserted
@@ -1435,6 +1442,7 @@ class PIIEngine:
 
         learnable: tuple[CachedSpan, ...] = ()
         if self._adaptive_pre_scan and self.config.adaptive.learning:
+            addresses = content_address_spans(text) if self.config.exempt_content_addresses else ()
             learnable = spans_from_entities(
                 e
                 for e in all_entities
@@ -1443,6 +1451,7 @@ class PIIEngine:
                     rule.allows(e.entity_type, e.text, self._allow_protected)
                     for rule in self._allow_rules
                 )
+                and not in_content_address(e, addresses, frozenset(self._blocked))
             )
         return DetectionReport(
             verdict.redacted, verdict.allowed, verdict.not_allowed, learnable, complete

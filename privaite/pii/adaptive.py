@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from privaite.pii.allow_list import AllowRule
+from privaite.pii.allow_list import AllowRule, content_address_spans, in_content_address
 from privaite.pii.detector_base import PIIDetector
 from privaite.pii.entity import PIIEntity
 from privaite.pii.learning_queue import DiskLearningQueue, Job, QueueResult
@@ -241,6 +241,8 @@ class AdaptiveLearner:
         detect_model: Callable[[str, str], Awaitable[list[PIIEntity]]] | None = None,
         settings: Callable[[], bytes] | None = None,
         excluded_types: frozenset[str] = frozenset(),
+        exempt_content_addresses: bool | Callable[[], bool] = False,
+        blocked: frozenset[str] = frozenset(),
     ) -> None:
         self.store = store
         self.model = model
@@ -251,6 +253,14 @@ class AdaptiveLearner:
         self._detect_model = detect_model
         self._settings = settings
         self._excluded_types = excluded_types
+        # A callable keeps the learner in step with in-place config mutation,
+        # the same reason the detector fingerprint includes the flag.
+        self._exempt_content_addresses = (
+            exempt_content_addresses
+            if callable(exempt_content_addresses)
+            else lambda: exempt_content_addresses
+        )
+        self._blocked = blocked
         self._budget = queue_bytes
         self._disk_queue = disk_queue
         self._wake = asyncio.Event()
@@ -375,6 +385,7 @@ class AdaptiveLearner:
             if learned_key in self._learned_jobs:
                 return True
             gaps = []
+            addresses = content_address_spans(text) if self._exempt_content_addresses() else ()
             for entity in entities:
                 if entity.entity_type in self._excluded_types:
                     continue
@@ -392,7 +403,7 @@ class AdaptiveLearner:
                 if any(
                     rule.allows(entity.entity_type, text[entity.start : entity.end], self.protected)
                     for rule in self.rules
-                ):
+                ) or in_content_address(entity, addresses, self._blocked):
                     continue
                 gaps.append(entity)
             inserted, unsearchable = self.store.learn_gaps(text, gaps)

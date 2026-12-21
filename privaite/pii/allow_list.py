@@ -142,7 +142,7 @@ def content_address_spans(text: str) -> list[tuple[int, int]]:
     return [match.span() for match in _CONTENT_ADDRESS.finditer(text)]
 
 
-def _in_content_address(
+def in_content_address(
     detection: PIIEntity, spans: Sequence[tuple[int, int]], blocked: frozenset[str]
 ) -> bool:
     """A detection a model made on shape alone, inside a content address.
@@ -221,7 +221,7 @@ def apply_allow_list(
             continue
         value = text[detection.start : detection.end]
         ok = any(rule.allows(detection.entity_type, value, protected) for rule in rules) or (
-            bool(content_addresses) and _in_content_address(detection, content_addresses, blocked)
+            bool(content_addresses) and in_content_address(detection, content_addresses, blocked)
         )
         for i in touched:
             previous = verdict[i]

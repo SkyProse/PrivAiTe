@@ -112,6 +112,99 @@ async def test_shared_policy_filters_disallowed_signature_types_and_allow_list(t
             await proxy.shutdown()
 
 
+async def test_content_address_not_learned_via_external_learner(tmp_path):
+    from privaite.pii.signatures import SignatureStore
+
+    pii_cfg = PIIConfig.model_validate(config(tmp_path))
+    text = "uses: actions/example@" + "a1" * 20
+    value = text[text.index("@") + 1 :]
+
+    class Model:
+        async def initialize(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def detect(self, text, language="en"):
+            if value not in text:
+                return []
+            start = text.index(value)
+            return [PIIEntity("SECRET", value, start, start + len(value), 0.99, "minilm")]
+
+    service = create_learning_app(
+        tmp_path / "db",
+        tmp_path / "key",
+        model=Model(),
+        foreground_profile="fast",
+        pii_config=pii_cfg,
+    )
+    async with service.router.lifespan_context(service):
+        proxy = PIIEngine(pii_cfg)
+        await proxy.initialize()
+        try:
+            masked, _ = await proxy.scrub_document(text)
+            assert masked == text
+            assert await proxy._learning_producer.flush()
+            await asyncio.wait_for(service.state.learner.drain(), 3)
+            with SignatureStore(
+                str(tmp_path / "db"), (tmp_path / "key").read_bytes(), read_only=True
+            ) as store:
+                assert store.counts_by_kind() == {}
+        finally:
+            await proxy.shutdown()
+
+
+async def test_reset_then_restart_and_relearn(tmp_path):
+    from privaite.pii.signature_reset import reset_legacy_signatures
+    from privaite.pii.signatures import SignatureStore
+
+    pii_cfg = PIIConfig.model_validate(config(tmp_path))
+    db, key = tmp_path / "db", tmp_path / "key"
+    name = "Sampleword Testword"
+
+    class Model:
+        async def initialize(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def detect(self, text, language="en"):
+            if name not in text:
+                return []
+            start = text.index(name)
+            return [PIIEntity("PERSON", name, start, start + len(name), 0.99, "minilm")]
+
+    service = create_learning_app(
+        db, key, model=Model(), foreground_profile="fast", pii_config=pii_cfg
+    )
+    async with service.router.lifespan_context(service):
+        with SignatureStore(str(db), key.read_bytes()) as store:
+            store.learn("legacy", [PIIEntity("LOCATION", "legacy", 0, 6, 0.99, "legacy")])
+    assert reset_legacy_signatures(db, key, tmp_path / "backup.db")["applied"]
+    assert reset_legacy_signatures(db, key)["total"] == 0
+
+    service = create_learning_app(
+        db, key, model=Model(), foreground_profile="fast", pii_config=pii_cfg
+    )
+    async with service.router.lifespan_context(service):
+        proxy = PIIEngine(pii_cfg)
+        await proxy.initialize()
+        try:
+            text = f"Meet {name}"
+            await proxy.scrub_document(text)
+            assert await proxy._learning_producer.flush()
+            await asyncio.wait_for(service.state.learner.drain(), 3)
+            masked, mapping = await proxy.scrub_document(text)
+            assert name not in masked
+            assert proxy.restore_document(masked, mapping) == text
+        finally:
+            await proxy.shutdown()
+    assert reset_legacy_signatures(db, key, tmp_path / "second.db")["already_done"]
+    assert reset_legacy_signatures(db, key)["total"] > 0
+
+
 async def test_direct_router_use_one_model_and_shared_durable_queue(tmp_path, monkeypatch):
     from privaite.pii import detector_minilm
 

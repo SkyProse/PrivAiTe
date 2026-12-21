@@ -141,6 +141,14 @@ def create_learning_app(
                 allow_protected,
                 disk_queue=queue,
                 detect_model=detect_for_learning,
+                # Without a config, match the shipped default (exempt on) so a
+                # standalone learner does not repollute with address hashes.
+                exempt_content_addresses=pii_config.exempt_content_addresses
+                if pii_config is not None
+                else True,
+                blocked=frozenset(pii_config.block_entities)
+                if pii_config is not None
+                else frozenset(),
                 excluded_types=FAST_EXCLUDED_ENTITY_TYPES
                 if foreground_profile == "fast"
                 else frozenset(),

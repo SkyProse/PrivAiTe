@@ -172,6 +172,47 @@ async def test_session_budget(make_engine):
     assert engine.pre_scan_budget(None) == 10
 
 
+async def test_content_address_is_not_learned_by_pre_scan(make_engine, monkeypatch):
+    engine = await make_engine()
+    text = "actions/example@" + "a1" * 20
+    value = text[8:]
+
+    async def detect(text, language="en"):
+        return [PIIEntity("LOCATION", value, 8, len(text), 0.99, "minilm")]
+
+    monkeypatch.setattr(engine.detectors[-1], "detect", detect)
+    masked, _ = await engine.scrub_document(text)
+    assert masked == text
+    assert engine._signatures.counts_by_kind() == {}
+
+
+async def test_deferred_content_address_is_not_learned(make_engine, monkeypatch):
+    from privaite.pii.engine import pre_scan_end
+
+    engine = await make_engine()
+    text = "actions/example@" + "a1" * 20
+    value = text[8:]
+    entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow(text, language="en"):
+        entered.set()
+        await release.wait()
+        finished.set()
+        return [PIIEntity("LOCATION", value, 8, len(text), 0.99, "minilm")]
+
+    monkeypatch.setattr(engine.detectors[-1], "detect", slow)
+    token = pre_scan_end.set(asyncio.get_running_loop().time() + 0.05)
+    try:
+        assert await engine._pre_scan_model(text, "en") is None
+        assert entered.is_set()
+    finally:
+        pre_scan_end.reset(token)
+        release.set()
+    await asyncio.wait_for(finished.wait(), 1)
+    await asyncio.sleep(0)
+    assert engine._signatures.counts_by_kind() == {}
+
+
 async def test_timeout_does_not_cancel_active_detection(make_engine, monkeypatch):
     from privaite.pii.engine import PIIProcessingError
 

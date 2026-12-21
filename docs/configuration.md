@@ -458,8 +458,42 @@ authoritative `allow_list` and `minilm.label_mapping`. Keep the MiniLM
 preset in the proxy configuration; the external learner owns the model, while
 proxies apply only signature types mapped in `detectors.minilm.label_mapping`.
 The configured structured entity filters and thresholds still apply.
+Content-address exemptions apply to learning on every path (pre-scan,
+deferred and background); a learner started without `--config` also exempts
+content addresses, matching the shipped default.
 Use `privaite signatures stats`, `check`, `forget` and `prune` for value-free
 inspection and removal of unwanted signatures.
+
+### One-time legacy signature cleanup
+
+After upgrading all proxies and the learner to the version with the adaptive
+content-address fix, operators may reset the contaminated signature database
+once. This removes **all learned signatures**, temporarily reducing detection
+coverage until learning repopulates them. Mandatory rules continue to run;
+unknown values can pass before learning. It does not erase the key, queue,
+session restore database, or existing backups.
+
+Stop all proxy producers, allow the upgraded learner to drain the queue, then
+stop the learner. The queue owner lock prevents a concurrent learner but cannot
+prove producers are stopped: the operator must verify that separately. Preview
+and run locally using the actual database and key paths (keep both private):
+
+```sh
+privaite signatures reset-legacy --database /state/signatures.db --key-file /state/key
+privaite signatures reset-legacy --database /state/signatures.db --key-file /state/key --backup /state/legacy-signatures-backup.db --stopped
+```
+
+The second command asks for confirmation, refuses a nonempty queue, creates a
+new integrity-checked SQLite backup, and records the one-time marker in the
+same transaction as deletion. An existing backup path is refused. Restart the
+learner and proxies and verify readiness and synthetic detection. Repeating the
+command will not erase subsequently learned signatures. For rollback, stop all
+processes and restore the backup with its original key; the backup predates the
+marker and may contain contaminated signatures, so do not rerun the reset
+without another explicit decision. A failed operation may leave an incomplete
+backup; verify its integrity and migration status before using or removing it.
+Protect backups and observe their retention
+policy: cleanup of the live database does not remove old backup copies.
 
 **Foreground:** exact case-sensitive signatures match maximal words or phrases
 of up to four words and 128 characters. The SQLite store holds HMAC digests,

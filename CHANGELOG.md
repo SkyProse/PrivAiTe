@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `privaite signatures reset-legacy` previews or, with operator confirmation and
+  a verified backup, performs the one-time cleanup of legacy learned signatures.
 - Opt-in local persistent restoration: encrypted stable mappings shared by
   proxy routes, bounded cache and per-value expiration up to seven days.
 - Opt-in gateway stage logs count known, unknown and remaining numbered
@@ -22,6 +24,8 @@ All notable changes to this project are documented here. The format follows
   dictionary. pymorphy3 and its Russian dictionary are new dependencies.
 
 ### Fixed
+- Content-address exemptions now also prevent adaptive learning of exempted
+  detections, with the same blocked-type and structured-secret safeguards.
 - Restore JSON-escaped placeholders in complete tool-call arguments in the
   gateway and both in-process integrations, preserving the original encoding
   when no value changes.

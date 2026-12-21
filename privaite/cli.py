@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import sqlite3
 from pathlib import Path
 from typing import BinaryIO
 
@@ -244,6 +245,42 @@ def signatures_forget_command(
     except Exception:
         raise click.ClickException("Signature store forget failed") from None
     click.echo(json.dumps({"removed": sum(by_kind.values()), "by_kind": by_kind}))
+
+
+@signatures_group.command("reset-legacy")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+@click.option("--backup", type=click.Path(path_type=Path), help="New backup path; enables reset")
+@click.option("--stopped", is_flag=True, help="Confirm all proxies and the learner are stopped")
+def signatures_reset_legacy_command(
+    database: Path, key_file: Path, backup: Path | None, stopped: bool
+) -> None:
+    """Preview or perform the one-time legacy signature cleanup."""
+    import json
+
+    from privaite.pii.signature_reset import reset_legacy_signatures
+
+    # These failures carry structural messages only (static ValueError texts,
+    # sqlite/os errors with paths, never entity values), so name the cause:
+    # "queue not empty" and "backup exists" need different operator actions.
+    try:
+        preview = reset_legacy_signatures(database, key_file)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise click.ClickException(f"Signature preview failed: {exc}") from None
+    click.echo(json.dumps(preview))
+    if backup is None or preview["already_done"]:
+        return
+    if not stopped:
+        raise click.ClickException("Stop all proxies and the learner and pass --stopped")
+    click.confirm("Delete all learned signatures after creating a backup?", abort=True)
+    try:
+        result = reset_legacy_signatures(database, key_file, backup)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"Signature reset failed: {exc}. A failed apply may leave a backup; "
+            "verify it and choose a new --backup path for a retry"
+        ) from None
+    click.echo(json.dumps(result))
 
 
 @signatures_group.command("prune")
