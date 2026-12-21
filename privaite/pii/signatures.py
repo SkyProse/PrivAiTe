@@ -5,8 +5,9 @@ from __future__ import annotations
 import hmac
 import re
 import sqlite3
-from collections import OrderedDict, deque
-from collections.abc import Iterable, Iterator
+from collections import Counter, OrderedDict, deque
+from collections.abc import Collection, Iterable, Iterator
+from itertools import pairwise
 from pathlib import Path
 from types import TracebackType
 
@@ -19,6 +20,123 @@ _MIN_CHARS = 4
 _BATCH = 128
 _INDEX_MAX_ROWS = 8192
 _SCAN_MEMO_LIMIT = 4096
+
+_SIGNATURE_MIN_SCORES: dict[str, float] = {
+    "PERSON": 0.8,
+    "ORGANIZATION": 0.8,
+    "DEMOGRAPHIC": 0.8,
+    "GOV_ID": 0.85,
+    "FINANCIAL": 0.85,
+    "SECRET": 0.75,
+}
+_DEFAULT_SIGNATURE_MIN_SCORE = 0.8
+_NON_SECRET_LITERALS = frozenset(
+    {
+        "localhost",
+        "iso8859-1",
+        "utf-16le",
+        "utf-16be",
+        "utf-32le",
+        "utf-32be",
+        "windows-1251",
+        "windows-1252",
+    }
+)
+_NAME_PARTICLES = frozenset(
+    {
+        "de",
+        "da",
+        "di",
+        "do",
+        "dos",
+        "das",
+        "del",
+        "della",
+        "der",
+        "den",
+        "van",
+        "von",
+        "la",
+        "le",
+        "du",
+        "al",
+        "el",
+        "bin",
+        "ibn",
+        "st",
+    }
+)
+_CODE_WORD_BLOCKLIST = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "none",
+        "self",
+        "cls",
+        "async",
+        "await",
+        "return",
+        "import",
+        "from",
+        "class",
+        "def",
+    }
+)
+
+
+def _is_title_name_word(word: str) -> bool:
+    if not word or not word[0].isupper() or not any(c.islower() for c in word):
+        return False
+    if not all(c.isalpha() or c in "-'\u2019" for c in word):
+        return False
+    return not any(a.isupper() and b.isupper() for a, b in pairwise(word))
+
+
+def is_learnable_signature(text: str, entity: PIIEntity) -> bool:
+    """Whether an in-context model span is safe to persist as a global
+    context-free signature.
+
+    A stored signature matches its exact string across every future request
+    and project without surrounding syntax. Values that are only PII in context
+    (a boolean after ``SECRET=``, a single given name, a lowercase code pair,
+    an ALL-CAPS acronym, or a short integer) must not enter the global index.
+    """
+    min_score = _SIGNATURE_MIN_SCORES.get(entity.entity_type, _DEFAULT_SIGNATURE_MIN_SCORE)
+    if entity.score < min_score:
+        return False
+    if not (0 <= entity.start < entity.end <= len(text)):
+        return False
+    value = text[entity.start : entity.end]
+    if not (_MIN_CHARS <= len(value) <= _MAX_CHARS):
+        return False
+    kind = entity.entity_type
+    if kind == "SECRET":
+        if len(value) < 8 or any(c.isspace() for c in value):
+            return False
+        if value.isalpha() or value.isdigit() or not any(c.isdigit() for c in value):
+            return False
+        return value.casefold() not in _NON_SECRET_LITERALS
+    if kind == "PERSON":
+        if any(c.isdigit() or c in "_@" for c in value):
+            return False
+        parts = value.split()
+        if not (2 <= len(parts) <= _MAX_WORDS):
+            return False
+        if any(w.casefold() in _CODE_WORD_BLOCKLIST for w in parts):
+            return False
+        titled = 0
+        for index, word in enumerate(parts):
+            if _is_title_name_word(word):
+                titled += 1
+            elif not (0 < index < len(parts) - 1 and word.casefold() in _NAME_PARTICLES):
+                return False
+        return titled >= 2
+    if kind == "GOV_ID":
+        return sum(c.isdigit() for c in value) >= 6
+    if kind == "FINANCIAL":
+        return sum(c.isdigit() for c in value) >= 8
+    return True
 
 
 def _candidates(text: str) -> Iterator[tuple[int, int, int]]:
@@ -192,6 +310,91 @@ class SignatureStore:
         if inserted:
             self._invalidate()
         return inserted, sum(map(len, wanted.values()))
+
+    def counts_by_kind(self) -> dict[str, int]:
+        return {
+            kind: int(count)
+            for kind, count in self._db.execute(
+                "SELECT kind, COUNT(*) FROM signatures GROUP BY kind ORDER BY 2 DESC, 1 ASC"
+            )
+        }
+
+    def forget(
+        self, values: Iterable[str], *, kinds: Collection[str] | None = None
+    ) -> dict[str, int]:
+        if self._read_only:
+            raise ValueError("Signature store is read-only")
+        digests = list(
+            dict.fromkeys(
+                hmac.digest(self._key, value.encode("utf-8"), "sha256") for value in values if value
+            )
+        )
+        if not digests:
+            return {}
+        kind_filter = tuple(dict.fromkeys(kinds)) if kinds is not None else ()
+        if kinds is not None and not kind_filter:
+            return {}
+        removed: Counter[str] = Counter()
+        with self._db:
+            for offset in range(0, len(digests), _BATCH):
+                chunk = digests[offset : offset + _BATCH]
+                d_marks = ",".join("?" for _ in chunk)
+                if kind_filter:
+                    k_marks = ",".join("?" for _ in kind_filter)
+                    params: tuple[object, ...] = (*chunk, *kind_filter)
+                    where = f"digest IN ({d_marks}) AND kind IN ({k_marks})"
+                else:
+                    params = tuple(chunk)
+                    where = f"digest IN ({d_marks})"
+                for (kind,) in self._db.execute(
+                    f"SELECT kind FROM signatures WHERE {where}", params
+                ).fetchall():
+                    removed[kind] += 1
+                self._db.execute(f"DELETE FROM signatures WHERE {where}", params)
+        if removed:
+            self._invalidate()
+        return dict(removed)
+
+    def prune_policy(
+        self,
+        *,
+        keep_kinds: Collection[str] | None = None,
+        min_person_words: int = 2,
+        min_secret_length: int = 8,
+    ) -> dict[str, int]:
+        if self._read_only:
+            raise ValueError("Signature store is read-only")
+        clauses: list[str] = []
+        params: list[object] = []
+        if keep_kinds is not None:
+            allowed = tuple(dict.fromkeys(keep_kinds))
+            if allowed:
+                marks = ",".join("?" for _ in allowed)
+                clauses.append(f"kind NOT IN ({marks})")
+                params.extend(allowed)
+            else:
+                clauses.append("1=1")
+        if min_person_words > 1:
+            clauses.append("(kind = 'PERSON' AND words < ?)")
+            params.append(min_person_words)
+        if min_secret_length > _MIN_CHARS:
+            clauses.append("(kind = 'SECRET' AND length < ?)")
+            params.append(min_secret_length)
+        if not clauses:
+            return {}
+        where = " OR ".join(clauses)
+        removed: Counter[str] = Counter()
+        with self._db:
+            for kind, count in self._db.execute(
+                f"SELECT kind, COUNT(*) FROM signatures WHERE {where} GROUP BY kind",
+                params,
+            ).fetchall():
+                removed[kind] += int(count)
+            if removed:
+                self._db.execute(f"DELETE FROM signatures WHERE {where}", params)
+        if removed:
+            self._invalidate()
+        return dict(removed)
 
     @staticmethod
     def _cost(kinds: tuple[str, ...]) -> int:

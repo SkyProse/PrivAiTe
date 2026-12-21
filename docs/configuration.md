@@ -450,10 +450,16 @@ folder. Mount the key read-only in the proxies; keep state and key outside Git.
 Use separate deployments, databases and keys for unrelated tenants.
 
 The profile requires one server worker per proxy, union merging,
-`on_error: block`, no blocked entity types or per-proxy allow lists, and
-mandatory structured-secret and contextual-name rules. Keep the MiniLM
-preset in the proxy configuration; the external learner owns the model.
+`on_error: block`, no blocked entity types or unshared per-proxy allow lists,
+and mandatory structured-secret and contextual-name rules. Set
+`adaptive.shared_policy: true` and pass `--config` to
+`privaite.pii.learning_service` when proxies and the external learner share one
+authoritative `allow_list` and `minilm.label_mapping`. Keep the MiniLM
+preset in the proxy configuration; the external learner owns the model, while
+proxies apply only signature types mapped in `detectors.minilm.label_mapping`.
 The configured structured entity filters and thresholds still apply.
+Use `privaite signatures stats`, `check`, `forget` and `prune` for value-free
+inspection and removal of unwanted signatures.
 
 **Foreground:** exact case-sensitive signatures match maximal words or phrases
 of up to four words and 128 characters. The SQLite store holds HMAC digests,

@@ -342,3 +342,86 @@ def test_oversized_store_does_not_build_partial_index_after_each_commit(tmp_path
                 assert [e.text for e in reader.detect(value)] == [value]
                 assert reader._index is None
             assert not any("ORDER BY digest,kind LIMIT" in query for query in queries)
+
+
+@pytest.mark.parametrize(
+    ("kind", "value", "score", "expected"),
+    [
+        ("PERSON", "Marie Dupont", 0.806, True),
+        ("PERSON", "Jean-Luc Picard", 0.9, True),
+        ("PERSON", "Sean O'Connor", 0.9, True),
+        ("PERSON", "Connor McDonald", 0.9, True),
+        ("PERSON", "Ludwig van Beethoven", 0.9, True),
+        ("PERSON", "Марии Петровны", 0.9, True),
+        ("PERSON", "Marie Dupont", 0.79, False),
+        ("PERSON", "Claude", 0.99, False),
+        ("PERSON", "await asyncio", 0.99, False),
+        ("PERSON", "BERT NER", 0.99, False),
+        ("PERSON", "LiteLLM Proxy", 0.99, False),
+        ("PERSON", "True False", 0.99, False),
+        ("SECRET", "SyntheticCredential123", 0.75, True),
+        ("SECRET", "9f86d081884c7d659a2feaa0c55ad015", 0.9, True),
+        ("SECRET", "SyntheticCredential123", 0.74, False),
+        ("SECRET", "PrivAiTe", 0.99, False),
+        ("SECRET", "true", 0.99, False),
+        ("SECRET", "false", 0.99, False),
+        ("SECRET", "sha256", 0.99, False),
+        ("SECRET", "104857600", 0.99, False),
+        ("GOV_ID", "4512 839104", 0.85, True),
+        ("GOV_ID", "BSD-3-Clause", 0.99, False),
+        ("FINANCIAL", "4111222233334444", 0.85, True),
+        ("FINANCIAL", "4111", 0.99, False),
+    ],
+)
+def test_is_learnable_signature_gates_shape_and_score(kind, value, score, expected):
+    from privaite.pii.signatures import is_learnable_signature
+
+    text = f"prefix {value} suffix"
+    start = text.index(value)
+    span = PIIEntity(kind, value, start, start + len(value), score, "minilm")
+    assert is_learnable_signature(text, span) is expected
+
+
+def test_forget_and_prune_policy_refresh_readers_without_plaintext(tmp_path):
+    path = str(tmp_path / "test.db")
+    with SignatureStore(path, KEY) as writer:
+        for kind, val in (
+            ("PERSON", "Marie Dupont"),
+            ("PERSON", "Claude"),
+            ("PERSON", "Claude Code"),
+            ("SECRET", "SyntheticCredential123"),
+            ("SECRET", "true"),
+            ("CONTACT", "config"),
+        ):
+            writer.learn(val, [PIIEntity(kind, val, 0, len(val), 0.99, "minilm")])
+
+        with SignatureStore(path, KEY, read_only=True) as reader:
+            assert reader.counts_by_kind() == {
+                "PERSON": 3,
+                "SECRET": 2,
+                "CONTACT": 1,
+            }
+            with pytest.raises(ValueError, match="read-only"):
+                reader.forget(["Claude Code"])
+            with pytest.raises(ValueError, match="read-only"):
+                reader.prune_policy(keep_kinds=("PERSON", "SECRET"))
+
+            pruned = writer.prune_policy(
+                keep_kinds=("PERSON", "SECRET"),
+                min_person_words=2,
+                min_secret_length=8,
+            )
+            assert pruned == {"CONTACT": 1, "PERSON": 1, "SECRET": 1}
+            assert reader.detect("config Claude true") == []
+            assert [e.text for e in reader.detect("Marie Dupont Claude Code")] == [
+                "Marie Dupont",
+                "Claude Code",
+            ]
+
+            forgotten = writer.forget(["Claude Code", "absent"], kinds=("PERSON",))
+            assert forgotten == {"PERSON": 1}
+            assert reader.detect("Claude Code") == []
+            assert [
+                (e.text, e.entity_type)
+                for e in reader.detect("Marie Dupont SyntheticCredential123")
+            ] == [("Marie Dupont", "PERSON"), ("SyntheticCredential123", "SECRET")]

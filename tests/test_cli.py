@@ -229,3 +229,87 @@ def test_verify_announces_the_minilm_download(monkeypatch, preset, size):
     monkeypatch.setattr(verify_module, "verify", fake_verify)
     result = CliRunner().invoke(main, ["verify", "--preset", preset])
     assert f"Using preset {preset}; the detection model downloads once ({size})." in result.output
+
+
+def test_signatures_cli_manages_store_without_echoing_values(tmp_path):
+    from privaite.pii.entity import PIIEntity
+    from privaite.pii.signatures import SignatureStore
+
+    db = tmp_path / "signatures.db"
+    key = tmp_path / "signatures.key"
+    key.write_bytes(b"s" * 32)
+    planted = ("Marie Dupont", "Claude Code", "true", "config", "SyntheticCredential123")
+    with SignatureStore(str(db), key.read_bytes()) as store:
+        store.learn("Marie Dupont", [PIIEntity("PERSON", "Marie Dupont", 0, 12, 0.9, "minilm")])
+        store.learn("Claude Code", [PIIEntity("PERSON", "Claude Code", 0, 11, 0.9, "minilm")])
+        store.learn("true", [PIIEntity("SECRET", "true", 0, 4, 0.9, "minilm")])
+        store.learn("config", [PIIEntity("CONTACT", "config", 0, 6, 0.9, "minilm")])
+        store.learn(
+            "SyntheticCredential123",
+            [PIIEntity("SECRET", "SyntheticCredential123", 0, 22, 0.95, "minilm")],
+        )
+
+    runner = CliRunner()
+    stats = runner.invoke(
+        main, ["signatures", "stats", "--database", str(db), "--key-file", str(key)]
+    )
+    assert stats.exit_code == 0
+    assert json.loads(stats.output)["total"] == 5
+
+    check = runner.invoke(
+        main,
+        ["signatures", "check", "--database", str(db), "--key-file", str(key)],
+        input="Claude Code\nabsent\n",
+    )
+    assert check.exit_code == 0
+    assert json.loads(check.output) == {"checked": 2, "matched": 1, "by_kind": {"PERSON": 1}}
+    assert all(secret not in check.output for secret in planted)
+
+    prune = runner.invoke(
+        main,
+        [
+            "signatures",
+            "prune",
+            "--database",
+            str(db),
+            "--key-file",
+            str(key),
+            "--keep-kind",
+            "PERSON",
+            "--keep-kind",
+            "SECRET",
+        ],
+    )
+    assert prune.exit_code == 0
+    assert json.loads(prune.output) == {
+        "removed": 2,
+        "by_kind": {"CONTACT": 1, "SECRET": 1},
+        "remaining": 3,
+    }
+
+    forget = runner.invoke(
+        main,
+        [
+            "signatures",
+            "forget",
+            "--database",
+            str(db),
+            "--key-file",
+            str(key),
+            "--kind",
+            "PERSON",
+        ],
+        input="Claude Code\n",
+    )
+    assert forget.exit_code == 0
+    assert json.loads(forget.output) == {"removed": 1, "by_kind": {"PERSON": 1}}
+    assert all(secret not in forget.output for secret in planted)
+
+    after = runner.invoke(
+        main, ["signatures", "stats", "--database", str(db), "--key-file", str(key)]
+    )
+    assert json.loads(after.output) == {
+        "total": 2,
+        "in_memory_index_eligible": True,
+        "by_kind": {"PERSON": 1, "SECRET": 1},
+    }

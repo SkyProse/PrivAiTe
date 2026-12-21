@@ -59,8 +59,12 @@ selected structured recognizers for email, IP, IBAN, checksum-valid cards and
 explicitly international phones. It skips NLP artifacts and context
 enhancement. Configured structured filters and thresholds still apply. One
 external MiniLM learner consumes encrypted jobs and enriches the shared
-signature database. New model detections of `PERSON`, `ORGANIZATION` and
-`DEMOGRAPHIC` need a score of at least 0.8 to become shared signatures.
+signature database. Because signatures match exact tokens globally without
+surrounding context, new signatures require confidence and shape checks (at
+least 0.8 for contextual types with 2+ title-cased words for `PERSON`, 0.75 and
+token shape with 8+ characters and digits for `SECRET`, and 0.85 with digit
+minimums for `GOV_ID` and `FINANCIAL`), and honour `--config`
+(`minilm.label_mapping` and shared `allow_list`).
 Adaptive Fast excludes `DATE_TIME` before merging detections, even if a date
 matches an old signature. Run the shared learner with
 `PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast` to skip new `DATE_TIME` signatures.

@@ -334,8 +334,12 @@ selected structured recognizers for email, IP, IBAN, checksum-valid cards and
 explicitly international phones. It skips NLP artifacts and context
 enhancement. Configured structured filters and thresholds still apply. One
 external MiniLM learner consumes encrypted jobs and enriches the shared
-signature database. New model detections of `PERSON`, `ORGANIZATION` and
-`DEMOGRAPHIC` need a score of at least 0.8 to become shared signatures.
+signature database. Because signatures match exact tokens globally without
+surrounding context, new signatures require confidence and shape checks (at
+least 0.8 for contextual types with 2+ title-cased words for `PERSON`, 0.75 and
+token shape with 8+ characters and digits for `SECRET`, and 0.85 with digit
+minimums for `GOV_ID` and `FINANCIAL`), and honour `--config`
+(`minilm.label_mapping` and shared `allow_list`).
 Adaptive Fast excludes `DATE_TIME` before merging detections, even if a date
 matches an old signature. Run the shared learner with
 `PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE=fast` to skip new `DATE_TIME` signatures.
@@ -1120,10 +1124,16 @@ folder. Mount the key read-only in the proxies; keep state and key outside Git.
 Use separate deployments, databases and keys for unrelated tenants.
 
 The profile requires one server worker per proxy, union merging,
-`on_error: block`, no blocked entity types or per-proxy allow lists, and
-mandatory structured-secret and contextual-name rules. Keep the MiniLM
-preset in the proxy configuration; the external learner owns the model.
+`on_error: block`, no blocked entity types or unshared per-proxy allow lists,
+and mandatory structured-secret and contextual-name rules. Set
+`adaptive.shared_policy: true` and pass `--config` to
+`privaite.pii.learning_service` when proxies and the external learner share one
+authoritative `allow_list` and `minilm.label_mapping`. Keep the MiniLM
+preset in the proxy configuration; the external learner owns the model, while
+proxies apply only signature types mapped in `detectors.minilm.label_mapping`.
 The configured structured entity filters and thresholds still apply.
+Use `privaite signatures stats`, `check`, `forget` and `prune` for value-free
+inspection and removal of unwanted signatures.
 
 **Foreground:** exact case-sensitive signatures match maximal words or phrases
 of up to four words and 128 characters. The SQLite store holds HMAC digests,

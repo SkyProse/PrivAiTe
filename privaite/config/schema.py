@@ -426,6 +426,7 @@ class AdaptiveConfig(StrictModel):
     pre_scan: bool = False
     foreground_profile: Literal["standard", "fast"] = "standard"
     external_learner: bool = False
+    shared_policy: bool = False
     cache_bytes: int = Field(default=100 * 1024 * 1024, ge=0, le=100 * 1024 * 1024)
     queue_disk_bytes: int = Field(default=1024**3, ge=1, le=10 * 1024**3)
 
@@ -541,16 +542,18 @@ class PIIConfig(StrictModel):
 
     def validate_adaptive(self) -> PIIConfig:
         a = self.adaptive
+        if a.shared_policy and not a.external_learner:
+            raise ValueError("Adaptive shared_policy requires external_learner")
         if a.external_learner and (
             not a.enabled
             or a.pre_scan
             or not a.database_read_only
             or not a.learning
-            or self.allow_list
+            or (self.allow_list and not a.shared_policy)
         ):
             raise ValueError(
                 "Adaptive external learner requires no pre-scan, read-only signatures, "
-                "learning enabled and no per-proxy allow list"
+                "learning enabled and no unshared per-proxy allow list"
             )
         if a.foreground_profile == "fast" and (
             not a.enabled

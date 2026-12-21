@@ -1033,6 +1033,7 @@ class PIIEngine:
                 str(self._adaptive_pre_scan),
                 str(self._adaptive_foreground_profile),
                 str(self._adaptive_external_learner),
+                str(cfg.adaptive.shared_policy),
                 str(cfg.adaptive.learning),
                 str(self._signatures.revision)
                 if include_revision and self._signatures is not None
@@ -1392,7 +1393,13 @@ class PIIEngine:
                 if signatures is None or signatures[0] != self._signatures.revision:
                     signatures = self._scan_signatures(text)
                 assert signatures is not None
-                all_entities.extend(signatures[1])
+                sig_entities = signatures[1]
+                if self.config.detectors.minilm.enabled:
+                    allowed_sig_types = set(self.config.detectors.minilm.label_mapping.values())
+                    sig_entities = [
+                        entity for entity in sig_entities if entity.entity_type in allowed_sig_types
+                    ]
+                all_entities.extend(sig_entities)
             if self._adaptive_foreground_profile == "fast":
                 all_entities = [
                     entity

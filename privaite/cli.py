@@ -146,5 +146,144 @@ def adaptive_import_command(
     click.echo(json.dumps(result))
 
 
+def _read_value_lines(stream: BinaryIO) -> list[str]:
+    lines: list[str] = []
+    for raw in stream:
+        value = raw.decode("utf-8").rstrip("\r\n")
+        if value and not value.startswith("#"):
+            lines.append(value)
+    return lines
+
+
+@main.group("signatures")
+def signatures_group() -> None:
+    """Value-free inspection and cleanup of an Adaptive signature store."""
+
+
+@signatures_group.command("stats")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+def signatures_stats_command(database: Path, key_file: Path) -> None:
+    """Report signature counts by entity type without exposing values."""
+    import json
+
+    from privaite.pii.signatures import _INDEX_MAX_ROWS, SignatureStore
+
+    try:
+        with SignatureStore(str(database), key_file.read_bytes(), read_only=True) as store:
+            by_kind = store.counts_by_kind()
+    except Exception:
+        raise click.ClickException("Signature store stats failed") from None
+    total = sum(by_kind.values())
+    click.echo(
+        json.dumps(
+            {
+                "total": total,
+                "in_memory_index_eligible": total <= _INDEX_MAX_ROWS,
+                "by_kind": by_kind,
+            }
+        )
+    )
+
+
+@signatures_group.command("check")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+@click.argument("input_file", type=click.File("rb"), default="-")
+def signatures_check_command(database: Path, key_file: Path, input_file: BinaryIO) -> None:
+    """Count how many input lines match stored signatures, without echoing values."""
+    import json
+    from collections import Counter
+
+    from privaite.pii.signatures import SignatureStore
+
+    try:
+        values = _read_value_lines(input_file)
+        by_kind: Counter[str] = Counter()
+        matched_lines = 0
+        with SignatureStore(str(database), key_file.read_bytes(), read_only=True) as store:
+            for value in values:
+                hits = store.detect(value)
+                if hits:
+                    matched_lines += 1
+                    for hit in hits:
+                        by_kind[hit.entity_type] += 1
+    except Exception:
+        raise click.ClickException("Signature store check failed") from None
+    click.echo(
+        json.dumps(
+            {
+                "checked": len(values),
+                "matched": matched_lines,
+                "by_kind": dict(by_kind),
+            }
+        )
+    )
+
+
+@signatures_group.command("forget")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+@click.option("--kind", "kinds", multiple=True, help="Restrict removal to specific entity types")
+@click.argument("input_file", type=click.File("rb"), default="-")
+def signatures_forget_command(
+    database: Path,
+    key_file: Path,
+    kinds: tuple[str, ...],
+    input_file: BinaryIO,
+) -> None:
+    """Remove exact values (one per line) from the signature store, value-free."""
+    import json
+
+    from privaite.pii.signatures import SignatureStore
+
+    try:
+        values = _read_value_lines(input_file)
+        with SignatureStore(str(database), key_file.read_bytes()) as store:
+            by_kind = store.forget(values, kinds=kinds or None)
+    except Exception:
+        raise click.ClickException("Signature store forget failed") from None
+    click.echo(json.dumps({"removed": sum(by_kind.values()), "by_kind": by_kind}))
+
+
+@signatures_group.command("prune")
+@click.option("--database", required=True, type=click.Path(path_type=Path))
+@click.option("--key-file", required=True, type=click.Path(path_type=Path))
+@click.option("--keep-kind", "keep_kinds", multiple=True, help="Entity types to retain")
+@click.option("--min-person-words", default=2, show_default=True, type=int)
+@click.option("--min-secret-length", default=8, show_default=True, type=int)
+def signatures_prune_command(
+    database: Path,
+    key_file: Path,
+    keep_kinds: tuple[str, ...],
+    min_person_words: int,
+    min_secret_length: int,
+) -> None:
+    """Prune disallowed types and invalid signature shapes from the store."""
+    import json
+
+    from privaite.pii.signatures import SignatureStore
+
+    try:
+        with SignatureStore(str(database), key_file.read_bytes()) as store:
+            by_kind = store.prune_policy(
+                keep_kinds=keep_kinds if keep_kinds else None,
+                min_person_words=min_person_words,
+                min_secret_length=min_secret_length,
+            )
+            remaining = sum(store.counts_by_kind().values())
+    except Exception:
+        raise click.ClickException("Signature store prune failed") from None
+    click.echo(
+        json.dumps(
+            {
+                "removed": sum(by_kind.values()),
+                "by_kind": by_kind,
+                "remaining": remaining,
+            }
+        )
+    )
+
+
 if __name__ == "__main__":
     main()

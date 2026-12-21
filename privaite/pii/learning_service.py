@@ -15,21 +15,21 @@ from typing import Literal
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from privaite.config.schema import PresidioDetectorConfig
+from privaite.config.schema import PIIConfig, PresidioDetectorConfig
 from privaite.middleware.limits import RequestSizeLimitMiddleware
 from privaite.pii.adaptive import FAST_EXCLUDED_ENTITY_TYPES, AdaptiveLearner
+from privaite.pii.allow_list import ALWAYS_PROTECTED, compile_rules
 from privaite.pii.detector_base import PIIDetector
+from privaite.pii.detector_fast_rules import FastRulesDetector
 from privaite.pii.detector_presidio import PresidioDetector
 from privaite.pii.entity import PIIEntity, merge_entities
 from privaite.pii.learning_queue import DEFAULT_DISK_QUEUE_BYTES, DiskLearningQueue
 from privaite.pii.signature_backups import backup_signatures
-from privaite.pii.signatures import SignatureStore
+from privaite.pii.signatures import SignatureStore, is_learnable_signature
 
 logger = logging.getLogger(__name__)
 MAX_BODY_BYTES = 512 * 1024
 CACHE_BYTES = 100 * 1024 * 1024
-_CONTEXTUAL_SIGNATURE_TYPES = frozenset({"PERSON", "ORGANIZATION", "DEMOGRAPHIC"})
-_CONTEXTUAL_SIGNATURE_MIN_SCORE = 0.8
 
 
 def _private_file(path: Path, data: bytes) -> None:
@@ -72,17 +72,34 @@ def create_learning_app(
     queue_bytes: int = DEFAULT_DISK_QUEUE_BYTES,
     backup_dir: Path | None = None,
     foreground_profile: Literal["standard", "fast"] = "standard",
+    pii_config: PIIConfig | None = None,
 ) -> FastAPI:
     """A single-worker service. Use only on a private local transport."""
+    if pii_config is not None:
+        if not pii_config.enabled or not pii_config.detectors.minilm.enabled:
+            raise ValueError("Learning service requires enabled PII and MiniLM configuration")
+        if pii_config.allow_list and not pii_config.adaptive.shared_policy:
+            raise ValueError("Learning service allow_list requires adaptive.shared_policy")
     _prepare_store(database, key_file)
+    allowed_types = (
+        frozenset(pii_config.detectors.minilm.label_mapping.values())
+        if pii_config is not None
+        else None
+    )
+    allow_rules = compile_rules(pii_config.allow_list) if pii_config is not None else ()
+    allow_protected = (
+        (ALWAYS_PROTECTED | frozenset(pii_config.block_entities))
+        if pii_config is not None
+        else frozenset()
+    )
 
     async def detect_for_learning(text: str, language: str) -> list[PIIEntity]:
         entities = await model.detect(text, language)
         return [
             entity
             for entity in entities
-            if entity.entity_type not in _CONTEXTUAL_SIGNATURE_TYPES
-            or entity.score >= _CONTEXTUAL_SIGNATURE_MIN_SCORE
+            if (allowed_types is None or entity.entity_type in allowed_types)
+            and is_learnable_signature(text, entity)
         ]
 
     @asynccontextmanager
@@ -90,7 +107,19 @@ def create_learning_app(
         if not database.exists():
             _private_file(database, b"")
         with SignatureStore(str(database), key_file.read_bytes(), cache_bytes=CACHE_BYTES) as store:
-            rules = PresidioDetector(PresidioDetectorConfig(nlp_engine="blank", languages=["en"]))
+            rules: PIIDetector
+            if pii_config is not None:
+                detector_cls = (
+                    FastRulesDetector if foreground_profile == "fast" else PresidioDetector
+                )
+                rules = detector_cls(
+                    pii_config.detectors.presidio,
+                    custom_patterns=pii_config.custom_patterns,
+                )
+            else:
+                rules = PresidioDetector(
+                    PresidioDetectorConfig(nlp_engine="blank", languages=["en"])
+                )
             await rules.initialize()
             try:
                 await model.initialize()
@@ -108,8 +137,8 @@ def create_learning_app(
             learner = AdaptiveLearner(
                 store,
                 model,
-                (),
-                frozenset(),
+                allow_rules,
+                allow_protected,
                 disk_queue=queue,
                 detect_model=detect_for_learning,
                 excluded_types=FAST_EXCLUDED_ENTITY_TYPES
@@ -233,35 +262,67 @@ def create_learning_app(
 def main() -> None:
     import uvicorn
 
+    from privaite.config.loader import load_config
     from privaite.config.schema import MiniLMDetectorConfig
     from privaite.pii.detector_minilm import MiniLMDetector
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="Optional shared PrivAiTe YAML policy file")
     parser.add_argument("--database", type=Path, required=True)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--backup-dir", type=Path)
-    parser.add_argument("--queue-disk-bytes", type=int, default=DEFAULT_DISK_QUEUE_BYTES)
+    parser.add_argument("--queue-disk-bytes", type=int, default=None)
     parser.add_argument("--port", type=int, default=8410)
     parser.add_argument(
         "--foreground-profile",
         choices=("standard", "fast"),
-        default=os.environ.get("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE", "standard"),
+        default=None,
     )
     args = parser.parse_args()
-    if args.foreground_profile not in ("standard", "fast"):
+    env_profile = os.environ.get("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE")
+    if env_profile is not None and env_profile not in ("standard", "fast"):
         parser.error("PRIVAITE_ADAPTIVE_FOREGROUND_PROFILE must be standard or fast")
-    model = MiniLMDetector(
-        MiniLMDetectorConfig(
-            backend="onnx_int8", onnx_intra_op_num_threads=2, onnx_allow_spinning=False
+
+    pii_config: PIIConfig | None = None
+    if args.config is not None:
+        pii_config = load_config(args.config).pii
+        profile: Literal["standard", "fast"] = (
+            args.foreground_profile or pii_config.adaptive.foreground_profile
         )
-    )
+        queue_bytes = (
+            args.queue_disk_bytes
+            if args.queue_disk_bytes is not None
+            else pii_config.adaptive.queue_disk_bytes
+        )
+        minilm_cfg = pii_config.detectors.minilm.model_copy(deep=True)
+        if (
+            "onnx_intra_op_num_threads" not in pii_config.detectors.minilm.model_fields_set
+            and minilm_cfg.onnx_intra_op_num_threads is None
+        ):
+            minilm_cfg.onnx_intra_op_num_threads = 2
+        if "onnx_allow_spinning" not in pii_config.detectors.minilm.model_fields_set:
+            minilm_cfg.onnx_allow_spinning = False
+        model = MiniLMDetector(minilm_cfg)
+    else:
+        resolved_profile = args.foreground_profile or env_profile or "standard"
+        assert resolved_profile in ("standard", "fast")
+        profile = "fast" if resolved_profile == "fast" else "standard"
+        queue_bytes = (
+            args.queue_disk_bytes if args.queue_disk_bytes is not None else DEFAULT_DISK_QUEUE_BYTES
+        )
+        model = MiniLMDetector(
+            MiniLMDetectorConfig(
+                backend="onnx_int8", onnx_intra_op_num_threads=2, onnx_allow_spinning=False
+            )
+        )
     app = create_learning_app(
         args.database,
         args.key_file,
         model=model,
         backup_dir=args.backup_dir,
-        queue_bytes=args.queue_disk_bytes,
-        foreground_profile=args.foreground_profile,
+        queue_bytes=queue_bytes,
+        foreground_profile=profile,
+        pii_config=pii_config,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False)
 

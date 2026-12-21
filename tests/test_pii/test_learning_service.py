@@ -92,23 +92,36 @@ async def test_fast_analysis_and_background_learning_share_signature_store(tmp_p
 
 
 @pytest.mark.parametrize("profile", ["fast", "standard"])
-async def test_only_confident_contextual_predictions_become_shared_signatures(tmp_path, profile):
-    text = "Fixture Role Widget Team Duty Quartz Vellum December Credential123"
+async def test_only_confident_and_well_shaped_predictions_become_shared_signatures(
+    tmp_path, profile
+):
+    text = (
+        "Fixture Role Widget Team Duty Quartz Stone Quartz await asyncio BERT NER "
+        "Vellum01 Vellum99 December WeakCred123 PrivAiTe true sha256 Credential123"
+    )
     model = Model()
 
     async def detect(source, language):
         return [
             PIIEntity(
-                kind, word, source.index(word), source.index(word) + len(word), score, "model"
+                kind, span, source.index(span), source.index(span) + len(span), score, "model"
             )
-            for word, kind, score in (
-                ("Fixture", "PERSON", 0.79),
+            for span, kind, score in (
+                ("Fixture Role", "PERSON", 0.79),
                 ("Widget", "ORGANIZATION", 0.79),
                 ("Duty", "DEMOGRAPHIC", 0.79),
-                ("Quartz", "PERSON", 0.8),
-                ("Vellum", "RECORD_ID", 0.6),
+                ("Quartz Stone", "PERSON", 0.8),
+                ("Quartz", "PERSON", 0.95),
+                ("await asyncio", "PERSON", 0.99),
+                ("BERT NER", "PERSON", 0.99),
+                ("Vellum01", "RECORD_ID", 0.79),
+                ("Vellum99", "RECORD_ID", 0.8),
                 ("December", "DATE_TIME", 0.99),
-                ("Credential123", "SECRET", 0.6),
+                ("WeakCred123", "SECRET", 0.74),
+                ("PrivAiTe", "SECRET", 0.99),
+                ("true", "SECRET", 0.99),
+                ("sha256", "SECRET", 0.99),
+                ("Credential123", "SECRET", 0.75),
             )
         ]
 
@@ -124,7 +137,74 @@ async def test_only_confident_contextual_predictions_become_shared_signatures(tm
         if profile == "standard":
             expected["DATE_TIME"] = 1
         assert counts == expected
+        for rejected in ("Quartz", "await asyncio", "BERT NER", "PrivAiTe", "true", "sha256"):
+            assert (await client.post("/check", json={"text": rejected})).json()["counts"] == {}
         assert (await client.get("/stats")).json()["disk_queue_jobs"] == 0
+
+
+async def test_learning_service_honors_shared_pii_config_and_allow_list(tmp_path):
+    from privaite.config.schema import PIIConfig
+
+    text = "config crp4222 Claude Code Marie Dupont SyntheticCredential123"
+    model = Model()
+
+    async def detect(source, language):
+        return [
+            PIIEntity(
+                kind, span, source.index(span), source.index(span) + len(span), score, "minilm"
+            )
+            for span, kind, score in (
+                ("config", "CONTACT", 0.99),
+                ("crp4222", "RECORD_ID", 0.99),
+                ("Claude Code", "PERSON", 0.95),
+                ("Marie Dupont", "PERSON", 0.85),
+                ("SyntheticCredential123", "SECRET", 0.95),
+            )
+        ]
+
+    model.detect = detect
+    pii_cfg = PIIConfig.model_validate(
+        {
+            "preset": "minilm",
+            "allow_list": [{"value": "Claude Code", "entity_types": ["PERSON"]}],
+            "detectors": {
+                "presidio": {"languages": ["en"], "nlp_engine": "blank"},
+                "minilm": {
+                    "enabled": True,
+                    "label_mapping": {"PERSON": "PERSON", "SECRET": "SECRET"},
+                },
+            },
+            "adaptive": {
+                "enabled": True,
+                "pre_scan": False,
+                "foreground_profile": "fast",
+                "external_learner": True,
+                "shared_policy": True,
+                "learning": True,
+                "database_read_only": True,
+                "database": str(tmp_path / "db"),
+                "key_file": str(tmp_path / "key"),
+            },
+        }
+    )
+    app = create_learning_app(
+        tmp_path / "db",
+        tmp_path / "key",
+        model=model,
+        foreground_profile="fast",
+        pii_config=pii_cfg,
+    )
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        assert (await client.post("/learn", json={"text": text})).status_code == 202
+        await asyncio.wait_for(app.state.learner.drain(), timeout=5)
+        for excluded in ("config", "crp4222", "Claude Code"):
+            assert (await client.post("/check", json={"text": excluded})).json()["counts"] == {}
+        assert (await client.post("/check", json={"text": "Marie Dupont"})).json()["counts"] == {
+            "PERSON": 1
+        }
+        assert (await client.post("/check", json={"text": "SyntheticCredential123"})).json()[
+            "counts"
+        ] == {"SECRET": 1}
 
 
 async def test_analysis_failure_does_not_echo_or_enqueue(tmp_path, monkeypatch):

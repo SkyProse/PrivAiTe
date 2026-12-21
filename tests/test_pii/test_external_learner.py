@@ -42,6 +42,76 @@ def test_external_learner_rejects_unshared_allow_policy(tmp_path):
         PIIConfig.model_validate(raw)
 
 
+def test_shared_policy_requires_external_learner(tmp_path):
+    raw = config(tmp_path, external_learner=False, database_read_only=False, shared_policy=True)
+    with pytest.raises(ValueError, match="shared_policy"):
+        PIIConfig.model_validate(raw)
+
+
+async def test_shared_policy_filters_disallowed_signature_types_and_allow_list(tmp_path):
+    from privaite.pii.signatures import SignatureStore
+
+    raw = config(tmp_path, shared_policy=True)
+    raw["allow_list"] = [{"value": "Claude Code", "entity_types": ["PERSON"]}]
+    raw["detectors"]["minilm"] = {
+        "enabled": True,
+        "label_mapping": {"PERSON": "PERSON", "SECRET": "SECRET"},
+    }
+    pii_cfg = PIIConfig.model_validate(raw)
+
+    class Model:
+        async def initialize(self):
+            pass
+
+        async def shutdown(self):
+            pass
+
+        async def detect(self, text, language="en"):
+            out = []
+            for span, kind in (
+                ("Claude Code", "PERSON"),
+                ("Marie Dupont", "PERSON"),
+                ("config", "CONTACT"),
+            ):
+                if span in text:
+                    idx = text.index(span)
+                    out.append(PIIEntity(kind, span, idx, idx + len(span), 0.95, "minilm"))
+            return out
+
+    service = create_learning_app(
+        tmp_path / "db",
+        tmp_path / "key",
+        model=Model(),
+        foreground_profile="fast",
+        pii_config=pii_cfg,
+    )
+    async with service.router.lifespan_context(service):
+        # Even if an old database already contains a CONTACT or GOV_ID signature,
+        # a proxy whose minilm.label_mapping only keeps PERSON and SECRET ignores it.
+        with SignatureStore(str(tmp_path / "db"), (tmp_path / "key").read_bytes()) as writer:
+            writer.learn("config", [PIIEntity("CONTACT", "config", 0, 6, 0.99, "legacy")])
+            writer.learn("12345678", [PIIEntity("GOV_ID", "12345678", 0, 8, 0.99, "legacy")])
+
+        proxy = PIIEngine(pii_cfg)
+        await proxy.initialize()
+        try:
+            sample = "Check config 12345678 in Claude Code with Marie Dupont"
+            first, _ = await proxy.scrub_document(sample)
+            assert "config" in first
+            assert "12345678" in first
+            assert "Claude Code" in first
+            assert await proxy._learning_producer.flush()
+            await asyncio.wait_for(service.state.learner.drain(), 3)
+            second, mapping = await proxy.scrub_document(sample)
+            assert "config" in second
+            assert "12345678" in second
+            assert "Claude Code" in second
+            assert "Marie Dupont" not in second
+            assert proxy.restore_document(second, mapping) == sample
+        finally:
+            await proxy.shutdown()
+
+
 async def test_direct_router_use_one_model_and_shared_durable_queue(tmp_path, monkeypatch):
     from privaite.pii import detector_minilm
 

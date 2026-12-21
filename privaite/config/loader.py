@@ -108,7 +108,7 @@ def load_config(path: str | Path | None = None) -> PrivAiTeConfig:
         )
         return PrivAiTeConfig.model_validate(_apply_session_restore(_apply_adaptive_pre_scan({})))
 
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         raw = yaml.safe_load(f) or {}
 
     interpolated = _apply_session_restore(_apply_adaptive_pre_scan(_interpolate_env_vars(raw)))
