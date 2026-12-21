@@ -224,6 +224,14 @@ carries any payload other than fully-held-back content.
 - Release (this fork): no PyPI package. A push to `main` builds, smoke-tests and
   publishes `ghcr.io/<owner>/privaite:main` and `:sha-<commit>`
   (`docker-publish.yml`); a GitHub release adds the semver tags, arm64 included.
+- **Push only to our fork, never to the original upstream.** `fork`
+  (`danielabelski/PrivAiTe`) is the only push target; `origin`
+  (`crp4222/PrivAiTe`) is the original project and is fetch-only for us. Our code
+  differs (the external-learner adaptive architecture and the rest of the fork
+  work), so we never push or merge our `main` into upstream. Upstream may
+  cherry-pick from us at their discretion; we cherry-pick detection fixes from
+  them. Do not open upstream PRs or push to `origin` unless the user explicitly
+  asks for that specific action.
 
 ## Recognizer vocabulary follows the language
 
