@@ -38,6 +38,29 @@ class _Pending:
     queued_at: float
 
 
+def _found_by_cue_only(entity: PIIEntity) -> bool:
+    """Whether the rules report this value only next to the word that names it.
+
+    The learner skips what the foreground already covers, which is right for a
+    value that a rule finds anywhere. A plate or a device number that needs its
+    cue would then never be learned, and its next mention without the cue would
+    go out in clear, so for the learner it does not count as covered.
+    """
+    if entity.entity_type == "LICENSE_PLATE":
+        from privaite.pii.recognizer_license_plate import is_distinctive_plate
+
+        return not is_distinctive_plate(entity.text)
+    if entity.entity_type in ("IMEI", "ICCID"):
+        from privaite.pii.recognizer_device_id import is_distinctive_device_id
+
+        return not is_distinctive_device_id(entity.entity_type, entity.text)
+    return False
+
+
+def _coverage(effective_spans: Sequence[PIIEntity]) -> tuple[tuple[int, int], ...]:
+    return tuple(sorted((e.start, e.end) for e in effective_spans if not _found_by_cue_only(e)))
+
+
 def _covers(current: tuple[tuple[int, int], ...], previous: tuple[tuple[int, int], ...]) -> bool:
     """A prior job covers every current gap if all its covered spans remain."""
     index = 0
@@ -94,7 +117,7 @@ class AdaptiveQueueProducer:
     ) -> bool:
         if not self._learning_enabled():
             return False
-        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        coverage = _coverage(effective_spans)
         digest = self.queue.digest(text, language, coverage)
         # A signature commit may extend coverage on an exact replay. The
         # previous job already learns all those gaps. Retain only a bounded
@@ -312,7 +335,7 @@ class AdaptiveLearner:
         settings = self._settings() if self._settings else None
         if (key, settings) in self._learned_jobs:
             return "duplicate"
-        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        coverage = _coverage(effective_spans)
         try:
             result = await asyncio.to_thread(disk.put, text, language, coverage, key)
         except Exception:
@@ -356,7 +379,7 @@ class AdaptiveLearner:
             settings = self._settings() if self._settings else None
             if (key, settings) in self._learned_jobs:
                 return False
-        coverage = tuple(sorted((e.start, e.end) for e in effective_spans))
+        coverage = _coverage(effective_spans)
         self._pending.add(key)
         self._pending_bytes += cost
         self.accepted += 1

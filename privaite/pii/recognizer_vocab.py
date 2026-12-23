@@ -27,6 +27,18 @@ from collections.abc import Mapping, Sequence
 SUPPORTED_LANGUAGES = frozenset({"de", "en", "es", "fr", "it", "nl", "pt"})
 
 
+# "is" and its plural, for a cue followed by a value: "the IMEI is ...".
+IS_WORDS = {
+    "de": r"ist|sind|lautet|lauten",
+    "en": r"is|are|was|were",
+    "es": r"es|son",
+    "fr": r"est|sont",
+    "it": r"è|e'|sono",
+    "nl": r"is|zijn",
+    "pt": r"é|são",
+}
+
+
 class LanguagePatterns:
     """Compiled patterns selected by the language a recognizer is built for.
 

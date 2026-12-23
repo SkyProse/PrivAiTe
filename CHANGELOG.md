@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `IMEI` and `ICCID`: numbers of mobile devices and SIM cards, by prefix, length
+  and check digit, or behind the word IMEI, ICCID or SIM card.
+- `LICENSE_PLATE`: vehicle licence plates behind a word that names one, in every
+  configurable language, and the French form AB-123-CD without one. Adaptive
+  can still learn a plate or number that only its cue gives away, when the model
+  recognises it, to mask later mentions without the cue.
+- A warning at startup names the types that a `label_mapping` leaves out, which
+  are sent in clear, and the names in it that the model does not have.
+
+### Changed
+- An IMEI that starts with 35, or with another prefix behind the word IMEI, is no
+  longer reported as `CREDIT_CARD` by the rule detectors. It is masked as `IMEI`, so a rule for cards does not apply to it: it
+  can be restored where cards are masked for good, blocking cards does not reject
+  it, and an `allow_list` entry limited to `CREDIT_CARD` does not let it through.
+  Block `IMEI` to keep rejecting it. A `custom_patterns` entry for `CREDIT_CARD`
+  keeps its type.
+
 ## [0.8.5] - 2026-12-21
 
 ### Added

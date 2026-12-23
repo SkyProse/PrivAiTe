@@ -24,6 +24,8 @@ The default engine. Handles structured PII through pattern matching and basic NE
 | Person names (capitalized, 2+ words) | spaCy NER, only kept if all words are capitalized |
 | Person names (lowercase or single word) | Contextual regex, only after "je m'appelle X", "my name is X", "ich heiße X", "Nom: X", etc. A cue that only means "I am" ("je suis", "I'm") additionally requires a capitalized name |
 | Dates (FR/DE) | Custom regex, "15 mars 1987", "3. März 1990", under a French or German configuration |
+| IMEI, ICCID | 15 digits with a common IMEI prefix, or 19 to 20 digits that start with 89, and a valid Luhn check digit; no check digit is needed behind the word IMEI (any prefix), ICCID or SIM card |
+| Vehicle licence plates | Contextual regex, after a word that names a plate in the configured language ("license plate X", "Kennzeichen X", "plaque d'immatriculation X") or a field such as `license_plate`, and through the list after a plural ("plates X, Y"); the French form AB-123-CD also without one |
 | Structured secrets (0.5.0) | PrivAiTe patterns for credential assignments, URI passwords and Authorization bearer values |
 
 Presidio is faster than the contextual model and produces few false positives on the clean benchmark documents. It misses names that spaCy doesn't recognize and arbitrary passwords without a recognized field name or URI/header structure.
@@ -190,7 +192,7 @@ What changes in practice:
 - **Types.** The model adds `ORGANIZATION`, `AGE`, `DEMOGRAPHIC`, `GOV_ID`,
   `NETWORK_ID`, `RECORD_ID` and `CONTACT` (emails, phones, URLs, user names) to
   what is masked. Remove a type from `detectors.minilm.label_mapping` to keep it
-  in clear.
+  in clear; the types left out are named in a warning at startup.
 - **False positives on code.** On 789,000 characters of the Python standard
   library (code and comments, almost no personal data besides author names),
   `ultrafast` masks 189 spans, `onnx` 475 and `minilm` 551. Most of what `onnx`
@@ -228,6 +230,8 @@ The default `onnx` preset does detect personal addresses (as `LOCATION`) and per
 - **The Presidio URL regex:** it matches code like `logging.getLogger` because `.ge` is a valid TLD. The `onnx` preset keeps it off, and the model still catches genuine personal URLs.
 - **spaCy dates on code:** the English model also labels code as dates (`connect(api_key`, `f.write(json.dumps(entry`). A span that holds code (a call, a snake_case identifier, brackets, an assignment) is cut there, and only the pieces holding a digit are kept, so the code is not rewritten while every number the span covered stays covered. Any other span is kept as spaCy reported it.
 - **Member accesses read as addresses (fixed in 0.8.5):** Presidio's URL pattern accepts a bare domain, and several top-level domains are the first letters of ordinary identifiers, so `os.getenv` reached the provider as `<URL_1>tenv` (`.ge`) and `self.password` as `<URL_1>ssword` (`.pa`). A match without a scheme that stops inside a longer word is dropped. A whole member access that parses as a domain (`self.host`) is still a URL.
+- **Licence plates with no cue:** a plate has no checksum and looks like a product code or a unit ("FY24 USD" has the form of a British plate), so "the truck AB12 CDE" is left to the model, which reports some of them as `RECORD_ID` and misses others. The same goes for a plate of only digits or only letters, with a cue or without. If your plates have one format, add it under `custom_patterns`.
+- **Cues in tool-call arguments:** the arguments are scanned value by value, without their keys, so `{"license_plate": "KL 07 CD 1234"}` there has no cue for the plate, while the same JSON inside a message has one. An IMEI or ICCID with a valid check digit is found in both.
 - **Code constants read as names (fixed in 0.8.5):** the French model labels `None`, `True` and `False` as places; a spaCy entity that is exactly one of those constants is dropped.
 
 The `light` preset has no contextual Privacy Filter model. 0.5.0 adds the same structured-secret rules to every preset that enables Presidio. Broad password recognition still requires an ML detector; these rules do not make `light` equivalent to `onnx`.

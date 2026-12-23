@@ -663,8 +663,9 @@ organizations).
 ## Built-in recognizers
 
 On top of Presidio's own recognizers, PrivAiTe registers a few of its own:
-contextual names, contextual locations, structured secrets and dates. Two things
-about them are worth knowing, because neither is obvious from the config:
+contextual names, contextual locations, structured secrets, dates, device numbers
+(`IMEI`, `ICCID`) and vehicle licence plates (`LICENSE_PLATE`). Two things about
+them are worth knowing, because neither is obvious from the config:
 
 **The `entities` allowlist does not scope them.** It scopes Presidio's own
 recognizers to the types the preset trusts them for; ours are exempt, otherwise
@@ -692,7 +693,8 @@ pii:
 ```
 
 Accepted names: `ContextualNameRecognizer`, `FrenchDateRecognizer`,
-`ContextualLocationRecognizer`, `StructuredSecretRecognizer`. The list is empty
+`ContextualLocationRecognizer`, `StructuredSecretRecognizer`,
+`DeviceIdentifierRecognizer`, `LicensePlateRecognizer`. The list is empty
 by default, so secret and contextual detection keep working unless you say
 otherwise. Disabling one also narrows what `block_entities` considers
 enforceable, so a rule that only that recognizer could satisfy is refused at
@@ -701,6 +703,15 @@ loads, so a typo cannot leave you believing a recognizer is off while it is
 still masking. Disabling `StructuredSecretRecognizer` also turns off the
 propagation of the credentials it identifies (see
 [detection](detection.md#structured-credentials-and-overlapping-types)).
+
+An IMEI that starts with 35 also passes Presidio's card pattern and its
+checksum. It is reported as `IMEI`, not as `CREDIT_CARD`, so a rule for cards
+(`mask`, `block_entities`, an `allow_list` entry limited to `CREDIT_CARD`) no
+longer applies to it: no payment card has 15 digits and that prefix. Behind the
+word IMEI the same holds for the other prefixes, except those of cards with 15
+digits (1, 2, 34, 37). It stays a card when your own `custom_patterns` entry for
+`CREDIT_CARD` matches it, when GLiNER reports it as a card while cards are
+blocked, masked or redacted, and when `DeviceIdentifierRecognizer` is disabled.
 
 These recognizers carry vocabulary, and vocabulary follows the language they are
 built for: a French deployment gets the French cues, an Italian one the Italian
@@ -811,6 +822,11 @@ coverage, and stitching order stay unchanged; tune the worker count and
 intra-op thread budget together. `onnx_allow_spinning: false` disables ONNX
 Runtime thread spinning, reducing idle CPU use at a potential latency cost
 for short inputs. Both options leave Core ML unchanged.
+`label_mapping` replaces the default mapping, it is not merged into it: list
+every type you want masked. A type left out is sent in clear, and a warning at
+startup names it, as well as a name the model does not have (`ADRESS`). The same
+warning covers `onnx`, `mlmodel`, `bert_ner` and `gliner` with their built-in
+models.
 `nlp_engine: blank` loads no spaCy model: the pattern recognizers and
 PrivAiTe's own recognizers still run, but spaCy's named entities are gone, so a
 name with no cue around it is left to the model. It is the faster choice on

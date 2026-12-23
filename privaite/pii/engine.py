@@ -291,6 +291,49 @@ class PIIEngine:
                 ", ".join(named),
             )
 
+    def _warn_unmapped_labels(self) -> None:
+        """A label_mapping in the config replaces the default one, it is not
+        merged into it: a label left out of it is dropped, so what the model finds
+        under that label is sent in clear. That is how a type is switched off, and
+        also what a forgotten or misspelled line does. Say so once at startup,
+        naming the labels. Only for the built-in models: the labels of another
+        model are not known here."""
+        # Labels a built-in model reports although the default mapping leaves
+        # them out on purpose: naming one is a choice, not a typo.
+        unmapped = {"bert_ner": {"MISC"}}
+        detectors = self.config.detectors
+        for name in ("bert_ner", "mlmodel", "onnx", "minilm", "gliner"):
+            cfg = getattr(detectors, name)
+            fields = type(cfg).model_fields
+            if not cfg.enabled or cfg.model_name != fields["model_name"].default:
+                continue
+            # GLiNER looks for the labels it is asked for; the other models have
+            # a fixed set, which the default mapping lists.
+            known = set(
+                cfg.labels
+                if name == "gliner"
+                else fields["label_mapping"].get_default(call_default_factory=True)
+            )
+            masked = {label for label, entity_type in cfg.label_mapping.items() if entity_type}
+            dropped = sorted(known - masked)
+            if dropped:
+                logger.warning(
+                    "%s.label_mapping leaves out %s: what the model finds under "
+                    "these labels is not masked",
+                    name,
+                    ", ".join(dropped),
+                )
+            # Without a mapping in the config there is nothing the operator wrote:
+            # a shorter GLiNER `labels` list alone is not a mistake.
+            unknown = sorted(set(cfg.label_mapping) - known - unmapped.get(name, set()))
+            if unknown and "label_mapping" in cfg.model_fields_set:
+                logger.warning(
+                    "%s.label_mapping names %s, which the model never reports; it knows %s",
+                    name,
+                    ", ".join(unknown),
+                    ", ".join(sorted(known)),
+                )
+
     async def initialize(self) -> None:
         self._ready = False
         self.config.validate_adaptive()
@@ -304,6 +347,7 @@ class PIIEngine:
         # or load is paid for.
         self._validate_block_entities()
         self._warn_allow_list_on_blocked_types()
+        self._warn_unmapped_labels()
         if self.config.detectors.dictionary.enabled:
             from privaite.pii.detector_dictionary import DictionaryDetector
 

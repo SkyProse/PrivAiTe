@@ -36,7 +36,9 @@ def build_recognizers(
     them.
     """
     from privaite.pii.recognizer_context import ContextualNameRecognizer
+    from privaite.pii.recognizer_device_id import DeviceIdentifierRecognizer
     from privaite.pii.recognizer_fr_date import FrenchDateRecognizer
+    from privaite.pii.recognizer_license_plate import LicensePlateRecognizer
     from privaite.pii.recognizer_location import ContextualLocationRecognizer
     from privaite.pii.recognizer_secret import StructuredSecretRecognizer
 
@@ -45,6 +47,8 @@ def build_recognizers(
         FrenchDateRecognizer(supported_language=lang),
         ContextualLocationRecognizer(supported_language=lang),
         StructuredSecretRecognizer(supported_language=lang, span_cache=secret_span_cache),
+        DeviceIdentifierRecognizer(supported_language=lang),
+        LicensePlateRecognizer(supported_language=lang),
     ]
     if russian_names:
         from privaite.pii.recognizer_ru_names import RussianNameRecognizer
@@ -72,6 +76,40 @@ def builtin_recognizer_entity_types(disabled: Sequence[str] = ()) -> set[str]:
     who switched a recognizer off.
     """
     return {t for rec in build_recognizers("en", disabled=disabled) for t in rec.supported_entities}
+
+
+def not_cards(
+    text: str, results: Sequence[tuple[str, Any]], custom_patterns: Sequence[Any]
+) -> set[tuple[int, int]]:
+    """The spans that Presidio's card pattern matched and that are an IMEI.
+    ``results`` are pairs of recognizer name and result.
+
+    Such a span keeps its mask, only its type is corrected to IMEI. Leaving both
+    types to the overlap resolution is not enough: a blocked or irreversible
+    CREDIT_CARD wins there on purpose, so blocking cards would go on rejecting
+    IMEIs. An operator's own pattern for cards is a decision, not a guess, so
+    what it matches stays a card. Without the device recognizer there is no IMEI
+    and nothing changes.
+    """
+    from privaite.pii.recognizer_custom import CustomPatternRecognizer
+    from privaite.pii.recognizer_device_id import is_card_like
+
+    cards = {(r.start, r.end) for _, r in results if r.entity_type == "CREDIT_CARD"}
+    spans = {
+        (r.start, r.end)
+        for name, r in results
+        if name == "DeviceIdentifierRecognizer"
+        and r.entity_type == "IMEI"
+        and (r.start, r.end) in cards
+        and not is_card_like(text[r.start : r.end])
+    }
+    own = [p for p in custom_patterns if p.entity_type == "CREDIT_CARD"] if spans else []
+    if own:
+        # Presidio keeps one of two equal results, so the one that is left does
+        # not say whether the operator's pattern matched too.
+        matches = CustomPatternRecognizer(own).analyze(text, ["CREDIT_CARD"], None)
+        spans -= {(m.start, m.end) for m in matches}
+    return spans
 
 
 def blank_nlp_engine(languages: Sequence[str]) -> Any:
@@ -322,6 +360,11 @@ class PresidioDetector(PIIDetector):
                     seen_spans.add(span_key)
                     all_results.append(result)
 
+        imeis = not_cards(
+            text,
+            [(r.recognition_metadata.get("recognizer_name", ""), r) for r in all_results],
+            self._custom_patterns,
+        )
         pii_entities = []
         for result in all_results:
             span = text[result.start : result.end]
@@ -343,7 +386,9 @@ class PresidioDetector(PIIDetector):
 
             for start, end in pieces:
                 entity = PIIEntity(
-                    entity_type=result.entity_type,
+                    entity_type="IMEI"
+                    if result.entity_type == "CREDIT_CARD" and (start, end) in imeis
+                    else result.entity_type,
                     text=text[start:end],
                     start=start,
                     end=end,
